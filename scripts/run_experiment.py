@@ -24,7 +24,14 @@ def parser():
     p.add_argument('--dataset', required=True, choices=['mind-small', 'adressa-1week'])
     default_file = ROOT / 'experiment.json'
     default_method = json.loads(default_file.read_text())['method'] if default_file.exists() else 'count'
-    p.add_argument('--method', choices=['count', 'ppmi', 'shrunk_ppmi'], default=default_method)
+    p.add_argument('--method', choices=['count', 'ppmi', 'shrunk_ppmi'], default=default_method,
+                   help='which score orders the top-k incoming neighbours')
+    p.add_argument('--edge-weight', choices=['none', 'count', 'ppmi', 'shrunk_ppmi'], default='none',
+                   help="none reproduces upstream, where GatedGraphConv(aggr='add') is called "
+                        'without edge_weight so every selected edge contributes equally. Any '
+                        'other value additionally multiplies each message by the normalised '
+                        'score, so the strength of a transition reaches the aggregation rather '
+                        'than only its rank. Shares --lambda with --method.')
     p.add_argument('--lambda', dest='shrinkage', type=float, default=5)
     p.add_argument('--seed', type=int, default=3407)
     p.add_argument('--data-dir', type=Path)
@@ -50,6 +57,7 @@ def build_command(args, data, output, positives, val_len, test_len):
             f'dataset.dataset_dir={data}', f'result_dir={output}',
             f'path.ckp_dir={output / "checkpoints"}', f'path.pred_dir={output}',
             f'neighbor_method={args.method}', f'pmi_lambda={args.shrinkage}',
+            f'edge_weight={args.edge_weight}',
             f'seed={args.seed}', 'batch_size=16', 'accumulation_steps=2',
             'optimizer.lr=0.0002', 'num_epochs=5', 'gpu_num=1', 'npratio=4',
             'model.num_neighbors=8', 'model.k_hops=2', 'model.directed=true',
@@ -97,6 +105,8 @@ def main():
     folder = 'MINDsmall' if args.dataset == 'mind-small' else 'AdressaSmall'
     data = (args.data_dir or ROOT / 'data' / folder).resolve()
     run_name = f'{args.dataset}-{args.method}-lambda{args.shrinkage:g}-seed{args.seed}'
+    if args.edge_weight != 'none':
+        run_name += f'-w{args.edge_weight}'
     if args.checkpoint:
         run_name += f'-eval-{args.split}'
     elif args.max_steps is not None:
@@ -129,6 +139,7 @@ def main():
     fingerprint = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
     command.append(f'data_fingerprint={fingerprint}')
     manifest = {'dataset': args.dataset, 'method': args.method, 'lambda': args.shrinkage,
+                'edge_weight': args.edge_weight,
                 'seed': args.seed, 'command': command, 'training': info, 'files_sha256': files,
                 'git_commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
                 'git_dirty': bool(subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT, text=True).strip()),

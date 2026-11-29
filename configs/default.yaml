@@ -33,6 +33,9 @@ gpu_num: 1
 reprocess: false
 neighbor_method: count
 pmi_lambda: 5.0
+# none = upstream (unweighted GatedGraphConv). count/ppmi/shrunk_ppmi
+# additionally feed the normalised score in as edge_weight.
+edge_weight: none
 eval_only: false
 eval_split: val
 checkpoint_path: null

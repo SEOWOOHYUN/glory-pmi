@@ -133,11 +133,17 @@ class EarlyStopping:
 
 
 def checkpoint_signature(cfg):
-    return {"dataset": cfg.dataset.dataset_name, "seed": cfg.seed,
-            "data_fingerprint": cfg.data_fingerprint,
-            "neighbor_method": cfg.neighbor_method,
-            "pmi_lambda": cfg.pmi_lambda if cfg.neighbor_method == 'shrunk_ppmi' else None,
-            "model": OmegaConf.to_container(cfg.model, resolve=True)}
+    signature = {"dataset": cfg.dataset.dataset_name, "seed": cfg.seed,
+                 "data_fingerprint": cfg.data_fingerprint,
+                 "neighbor_method": cfg.neighbor_method,
+                 "pmi_lambda": cfg.pmi_lambda if cfg.neighbor_method == 'shrunk_ppmi' else None,
+                 "model": OmegaConf.to_container(cfg.model, resolve=True)}
+    # Added only when weighting is on, so checkpoints and resume files written before
+    # edge weighting existed keep matching the unweighted arms exactly.
+    weighting = getattr(cfg, 'edge_weight', 'none')
+    if weighting != 'none':
+        signature["edge_weight"] = weighting
+    return signature
 
 
 def check_checkpoint(checkpoint, cfg):
