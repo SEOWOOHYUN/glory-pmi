@@ -31,6 +31,10 @@ def parser():
     p.add_argument('--output', type=Path)
     p.add_argument('--resume', action='store_true')
     p.add_argument('--save-every', type=positive_int, default=1000)
+    p.add_argument('--val-steps', type=positive_int, default=1000,
+                   help='minibatches between validations; raise it on Adressa, whose '
+                        'validation split is 3.6x MIND-small. Use the SAME value for every '
+                        'arm being compared: it changes model selection.')
     p.add_argument('--prepare', action='store_true', help='rebuild preprocessing (first run required)')
     p.add_argument('--checkpoint', type=Path, help='evaluate this checkpoint instead of training')
     p.add_argument('--split', choices=['val', 'test'], default='val')
@@ -51,7 +55,7 @@ def build_command(args, data, output, positives, val_len, test_len):
             'model.num_neighbors=8', 'model.k_hops=2', 'model.directed=true',
             'model.use_graph_type=0', 'model.head_num=20', 'model.head_dim=20',
             'dropout_probability=0.2', 'warmup_ratio=0.1', 'early_stop_patience=5',
-            'val_skip_epochs=2', 'val_steps=1000', 'num_workers=0',
+            'val_skip_epochs=2', f'val_steps={args.val_steps}', 'num_workers=0',
             f'dataset.pos_count={positives}', f'dataset.val_len={val_len}',
             f'dataset.test_len={test_len}', 'ml_label=experiment',
             f'reprocess={str(args.prepare).lower()}', 'export_predictions=true',
@@ -129,6 +133,7 @@ def main():
                 'git_commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
                 'git_dirty': bool(subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT, text=True).strip()),
                 'scope': 'validation' if args.split == 'val' else 'held-out test',
+                'val_steps': args.val_steps,
                 'accumulation': 'upstream sum of two minibatch mean losses, no division by 2'}
     (output / ('resume-manifest.json' if args.resume else 'manifest.json')).write_text(json.dumps(manifest, indent=2) + '\n')
     environment = dict(os.environ, PROJECT_ROOT=str(ROOT), WANDB_MODE='disabled')
