@@ -81,16 +81,26 @@ def read_adressa(archive_path):
 class _PopularityStrata:
     """Articles bucketed by click count on a log2 scale, updated as the week progresses.
 
-    Matching beats weighting here. Drawing negatives in proportion to clicks equalises the
-    *marginal* popularity of candidates and positives, which works inside one day but
-    inverts across days: measured on Adressa-1week, proportional draws took popularity-only
-    AUC from 0.9924 to 0.5594 on day 5 yet to 0.2839 on day 6, because day-6 positives are
-    fresh articles with little history while the weighted pool is the established
-    catalogue. Matching each negative to the positive's own popularity bucket removes
-    popularity symmetrically instead of reversing it.
-
     A click is the only thing that makes an article visible, so every bucketed article was
     necessarily first seen before the current timestamp.
+
+    MEASURED LIMITATION. Matching on cumulative prior clicks only partly removes the free
+    popularity signal. Against train-split readership -- the statistic Head and the graph
+    audit use -- popularity-only AUC goes 0.9924 -> 0.9278 on day 5 and 0.6969 -> 0.3208 on
+    day 6, so day 6 inverts rather than equalising. Two causes, measured separately:
+
+    1. A log2 bucket spans a factor of two. The positive is chosen by having been clicked,
+       so inside its bucket it sits systematically high, while negatives are drawn evenly
+       across the band.
+    2. Article age is confounded with cumulative clicks. Bucket 1 holds both a brand-new
+       day-6 article and an old article nobody read. Many day-6 positives have zero
+       train-split readership while their matched negatives have some, which flips the sign.
+
+    Proportional-to-clicks draws score 0.5594 on day 5 but 0.2839 on day 6, so neither
+    variant is sufficient on its own. Matching on click *rate* or stratifying on article age
+    would address cause 2; narrower bands would address cause 1. Until then, treat this mode
+    as a partial control and read `matching_quality` alongside these numbers -- a small
+    mean bucket distance does NOT imply the free signal is gone.
     """
 
     def __init__(self, size):
@@ -138,8 +148,8 @@ def _emit_popularity(files, by_user, user_numbers, available, times, ids, tz,
 
     Each negative is therefore drawn from the positive's own popularity bucket -- click
     counts on a log2 scale -- widening to neighbouring buckets only when a bucket cannot
-    supply enough distinct articles. See _PopularityStrata for why matching is used instead
-    of proportional weighting.
+    supply enough distinct articles. _PopularityStrata documents how much of the free signal
+    this actually removes; it is a partial control, not a solved one.
 
     Popularity is recounted as the week progresses and never includes the impression's own
     timestamp, so no future click can influence a candidate list. This walks every click in
