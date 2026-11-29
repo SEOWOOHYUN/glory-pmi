@@ -16,6 +16,49 @@ class RunnerTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             module.parser().parse_args(['--dataset', 'mind-small', '--max-steps', '0'])
 
+    def test_epoch_budget_defaults_are_unchanged(self):
+        """Existing runs must keep the upstream schedule when the flags are not passed."""
+        args = module.parser().parse_args(['--dataset', 'adressa-1week'])
+        command = module.build_command(args, Path('/tmp/data'), Path('/tmp/r'), 100, 20, 20)
+        self.assertIn('num_epochs=5', command)
+        self.assertIn('val_skip_epochs=2', command)
+
+    def test_epoch_budget_is_forwarded(self):
+        args = module.parser().parse_args(['--dataset', 'adressa-1week',
+                                           '--epochs', '2', '--val-skip-epochs', '1'])
+        command = module.build_command(args, Path('/tmp/data'), Path('/tmp/r'), 100, 20, 20)
+        self.assertIn('num_epochs=2', command)
+        self.assertIn('val_skip_epochs=1', command)
+
+    def test_skipping_every_epoch_leaves_nothing_to_select_on(self):
+        """--val-skip-epochs >= --epochs validates only at max_steps, selecting nothing."""
+        import sys
+        for skip, epochs in (('2', '2'), ('3', '2')):
+            with self.subTest(skip=skip, epochs=epochs):
+                saved = sys.argv
+                sys.argv = ['run_experiment.py', '--dataset', 'adressa-1week',
+                            '--epochs', epochs, '--val-skip-epochs', skip, '--dry-run']
+                try:
+                    with self.assertRaises(ValueError) as caught:
+                        module.main()
+                    self.assertIn('--val-skip-epochs', str(caught.exception))
+                finally:
+                    sys.argv = saved
+
+    def test_one_below_the_epoch_count_is_allowed(self):
+        """The guard must not reject the configuration we actually want to run."""
+        import sys
+        saved = sys.argv
+        sys.argv = ['run_experiment.py', '--dataset', 'adressa-1week',
+                    '--epochs', '2', '--val-skip-epochs', '1', '--dry-run',
+                    '--data-dir', '/nonexistent-on-purpose']
+        try:
+            # Passes the guard, then fails later on the missing data directory.
+            with self.assertRaises((FileNotFoundError, OSError)):
+                module.main()
+        finally:
+            sys.argv = saved
+
     def test_datasets_share_training_conditions(self):
         args = module.parser().parse_args(['--dataset', 'mind-small', '--method', 'count'])
         first = module.build_command(args, Path('/tmp/data'), Path('/tmp/result'), 100, 20, 20)

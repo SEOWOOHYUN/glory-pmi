@@ -229,14 +229,26 @@ python scripts/run_experiment.py --dataset adressa-1week --method shrunk_ppmi --
 |---|---|
 | 배치 / gradient accumulation | 16 / 2 |
 | optimizer / 학습률 | Adam / 0.0002 |
-| 최대 epoch / 조기 종료 | 5 / validation AUC 5회 연속 미개선 |
-| 검증 | 2 epoch 이후 1,000 미니배치마다 + 마지막 미니배치 |
+| 최대 epoch / 조기 종료 | 기본 5, `--epochs` 로 변경 / validation AUC 5회 연속 미개선 |
+| 검증 | 기본 2 epoch 이후 1,000 미니배치마다 + 마지막 미니배치 (`--val-skip-epochs`, `--val-steps`) |
 | seed | 기본 3407, 최종 비교는 3407·2024·42 권장 |
 | 이웃 / hop / 그래프 | 8 / 2 / directed consecutive |
 | 학습 음성 샘플 수 / dropout | 4 / 0.2 |
 | 모델 선택 | validation AUC |
 
 기울기는 원본 코드처럼 **미니배치 평균 loss를 두 번 합산**합니다. loss를 2로 나누지 않으므로 일반적인 평균 loss 배치 32와 완전히 같다고 설명하면 안 됩니다. 모든 방법에 같은 동작을 적용합니다. 마지막 남은 누적 기울기도 업데이트합니다.
+
+`--epochs` 와 `--val-skip-epochs` 는 기본값(5 / 2)을 그대로 두면 상류 일정과 동일합니다. 예산을 줄일 때는 **`--val-skip-epochs` 를 `--epochs` 보다 작게** 두어야 합니다 — 같거나 크면 마지막 미니배치에서 한 번만 검증해 선택할 체크포인트가 없고, 실행기가 이를 거부합니다.
+
+Adressa-1week 실측(2026-11-29)에 근거한 축소 예시입니다. step 50,000(2 epoch 직후) 검증이 AUC 0.8867 로 가장 높았고 다음 55,000 에서 0.8455 로 떨어졌습니다. 다만 그 50,000 은 **처음 측정한 지점**이지 최대점이 입증된 것은 아니므로, `--val-skip-epochs 1` 로 낮춰 25k~45k 구간도 함께 봅니다(이전 실행은 그 구간을 측정하지 않았습니다).
+
+```bash
+python scripts/run_experiment.py --dataset adressa-1week \
+  --method count --edge-weight none --seed 3407 \
+  --epochs 2 --val-skip-epochs 1 --val-steps 5000
+```
+
+`--epochs` 는 `max_steps` 를 바꾸고 `max_steps` 는 resume 서명에 들어갑니다. 따라서 **예산이 다르면 기존 `last.pt` 로 재개할 수 없습니다.** 결과 폴더 이름을 예산별로 구분해 두면 서명 불일치로 죽는 일을 피할 수 있습니다.
 
 같은 seed끼리 Count↔PPMI↔보정 PPMI를 비교합니다. λ는 1·5·20·100 전체를 validation에서 평가하고 선택 기준을 고정합니다. 최종 판단은 최소 3개 학습 시드의 평균과 변동을 함께 봅니다. 별도 seed로 후보를 다시 만들지 마세요.
 

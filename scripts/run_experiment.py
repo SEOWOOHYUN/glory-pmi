@@ -38,6 +38,15 @@ def parser():
     p.add_argument('--output', type=Path)
     p.add_argument('--resume', action='store_true')
     p.add_argument('--save-every', type=positive_int, default=1000)
+    p.add_argument('--epochs', type=positive_int, default=5,
+                   help='training epochs. Lower it to reach a comparable stopping point sooner; '
+                        'keep it identical across arms. Changing it changes max_steps, which is '
+                        'part of the resume signature, so an existing run cannot be resumed under '
+                        'a different value.')
+    p.add_argument('--val-skip-epochs', type=positive_int, default=2,
+                   help='epochs to train before the first validation. It must stay below --epochs: '
+                        'at --epochs 2 the default 2 leaves only the final validation, so there is '
+                        'nothing to select a checkpoint from.')
     p.add_argument('--val-steps', type=positive_int, default=1000,
                    help='minibatches between validations; raise it on Adressa, whose '
                         'validation split is 3.6x MIND-small. Use the SAME value for every '
@@ -59,11 +68,11 @@ def build_command(args, data, output, positives, val_len, test_len):
             f'neighbor_method={args.method}', f'pmi_lambda={args.shrinkage}',
             f'edge_weight={args.edge_weight}',
             f'seed={args.seed}', 'batch_size=16', 'accumulation_steps=2',
-            'optimizer.lr=0.0002', 'num_epochs=5', 'gpu_num=1', 'npratio=4',
+            'optimizer.lr=0.0002', f'num_epochs={args.epochs}', 'gpu_num=1', 'npratio=4',
             'model.num_neighbors=8', 'model.k_hops=2', 'model.directed=true',
             'model.use_graph_type=0', 'model.head_num=20', 'model.head_dim=20',
             'dropout_probability=0.2', 'warmup_ratio=0.1', 'early_stop_patience=5',
-            'val_skip_epochs=2', f'val_steps={args.val_steps}', 'num_workers=0',
+            f'val_skip_epochs={args.val_skip_epochs}', f'val_steps={args.val_steps}', 'num_workers=0',
             f'dataset.pos_count={positives}', f'dataset.val_len={val_len}',
             f'dataset.test_len={test_len}', 'ml_label=experiment',
             f'reprocess={str(args.prepare).lower()}', 'export_predictions=true',
@@ -96,6 +105,10 @@ def check_cache(data, fingerprint, rebuild):
 
 def main():
     args = parser().parse_args()
+    if args.val_skip_epochs >= args.epochs:
+        raise ValueError(f'--val-skip-epochs {args.val_skip_epochs} with --epochs {args.epochs} '
+                         'leaves only the final validation, so no checkpoint can be selected; '
+                         'use a smaller --val-skip-epochs')
     if args.shrinkage not in (1, 5, 20, 100):
         raise ValueError('Prespecified lambda grid: 1, 5, 20, 100')
     if args.split == 'test' and not args.checkpoint:
@@ -144,7 +157,8 @@ def main():
                 'git_commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
                 'git_dirty': bool(subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT, text=True).strip()),
                 'scope': 'validation' if args.split == 'val' else 'held-out test',
-                'val_steps': args.val_steps,
+                'val_steps': args.val_steps, 'epochs': args.epochs,
+                'val_skip_epochs': args.val_skip_epochs,
                 'accumulation': 'upstream sum of two minibatch mean losses, no division by 2'}
     (output / ('resume-manifest.json' if args.resume else 'manifest.json')).write_text(json.dumps(manifest, indent=2) + '\n')
     environment = dict(os.environ, PROJECT_ROOT=str(ROOT), WANDB_MODE='disabled')
