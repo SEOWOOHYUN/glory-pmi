@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+# Run the Adressa-1week arms end to end on a RunPod pod (or any Linux CUDA box).
+#
+# Colab kept losing the runtime mid-run, so this does the same work without a browser
+# session to lose. Everything is idempotent: re-running continues from the last
+# checkpoint rather than starting over.
+#
+#   cd /workspace && git clone -b feat/pmi-edge-weighted-aggregation \
+#       https://github.com/SEOWOOHYUN/glory-pmi.git && cd glory-pmi
+#   nohup bash scripts/run_runpod.sh > /workspace/glory.log 2>&1 &
+#   tail -f /workspace/glory.log
+#
+# nohup matters: without it the run dies when the SSH session drops. `tmux` works too.
+#
+# Knobs (environment variables, all optional):
+#   STORE=/workspace/glory-pmi-store   data and results live here; keep it on the volume
+#   EPOCHS=2  VAL_SKIP_EPOCHS=1  VAL_STEPS=5000  VAL_IMPRESSIONS=50000  SEED=3407
+#   ARMS="count:none count:ppmi ppmi:none"   method:edge_weight pairs, in order
+#   SKIP_INSTALL=1                     reuse an environment you already installed
+#
+# Every arm must share the same knobs, or the arms stop being comparable.
+
+set -euo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+STORE="${STORE:-/workspace/glory-pmi-store}"
+SEED="${SEED:-3407}"
+EPOCHS="${EPOCHS:-2}"
+VAL_SKIP_EPOCHS="${VAL_SKIP_EPOCHS:-1}"
+VAL_STEPS="${VAL_STEPS:-5000}"
+VAL_IMPRESSIONS="${VAL_IMPRESSIONS:-50000}"
+ARMS="${ARMS:-count:none count:ppmi ppmi:none}"
+LAMBDA="${LAMBDA:-5}"
+
+ARCHIVE_URL="https://reclab.idi.ntnu.no/dataset/one_week.tar.gz"
+ARCHIVE_BYTES=1414905649
+ARCHIVE="$STORE/downloads/one_week.tar.gz"
+FULL="$STORE/data/AdressaSmall"
+DATA="$STORE/data/AdressaSmall-val$((VAL_IMPRESSIONS / 1000))k"
+RUNS="$STORE/runs"
+
+export PROJECT_ROOT="$REPO"
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
+export WANDB_MODE=disabled
+export PYTHONUNBUFFERED=1
+
+say() { printf '\n=== %s — %s\n' "$(date -u '+%H:%M:%SZ')" "$*"; }
+
+# GNU stat on Linux, BSD stat on macOS, so that a dry run on a laptop behaves.
+file_size() { stat -c%s "$1" 2>/dev/null || stat -f%z "$1" 2>/dev/null || echo 0; }
+
+mkdir -p "$STORE/downloads" "$STORE/data" "$RUNS"
+
+# ---------------------------------------------------------------- dependencies
+if [ "${SKIP_INSTALL:-0}" != "1" ]; then
+  say 'installing dependencies (torch is expected to be in the image already)'
+  python -c 'import torch' 2>/dev/null || {
+    echo 'torch is missing. Use a RunPod PyTorch CUDA template, or install a wheel first:'
+    echo '  pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu126'
+    exit 1
+  }
+  pip install -q torch-geometric==2.6.1 nltk==3.9.1 omegaconf==2.3.0 \
+      hydra-core==1.3.2 wandb==0.19.11 pyrootutils==1.0.4
+  pip freeze > "$STORE/environment-lock.txt"
+fi
+
+python - <<'PY'
+import torch
+print('torch', torch.__version__, '| cuda', torch.version.cuda, '| available', torch.cuda.is_available())
+if torch.cuda.is_available():
+    print('gpu  ', torch.cuda.get_device_name(0))
+PY
+
+# ---------------------------------------------------------------------- data
+if [ ! -f "$ARCHIVE" ] || [ "$(file_size "$ARCHIVE")" != "$ARCHIVE_BYTES" ]; then
+  say 'downloading Adressa one-week (1.4 GB, resumable)'
+  curl -fL -C - --retry 5 --retry-delay 5 "$ARCHIVE_URL" -o "$ARCHIVE"
+fi
+actual="$(file_size "$ARCHIVE")"
+[ "$actual" = "$ARCHIVE_BYTES" ] || { echo "archive incomplete: $actual/$ARCHIVE_BYTES — rerun to resume"; exit 1; }
+say "archive OK ($actual bytes)"
+
+if [ ! -d "$FULL" ]; then
+  say 'preparing Adressa (CET days 1-4 history, 5 train, 6 val, 7 test)'
+  python "$REPO/scripts/prepare_data.py" adressa-1week \
+      --archive "$ARCHIVE" --output "$FULL" --seed "$SEED" --negatives 20
+fi
+
+# Validation is sampled, training and test are hard-linked unmodified. A full
+# validation pass took 31.3 min and wrote a 247 MB jsonl each time; 50k cuts that
+# to about 6.2 min and 49 MB, well inside the precision this comparison needs.
+if [ ! -d "$DATA" ]; then
+  say "reducing the validation split to ~$VAL_IMPRESSIONS impressions"
+  python "$REPO/scripts/reduce_validation.py" \
+      --input "$FULL" --output "$DATA" \
+      --val-impressions "$VAL_IMPRESSIONS" --seed "$SEED"
+fi
+
+say 'graph audit (CPU) — does the neighbour set actually change?'
+python "$REPO/scripts/audit_graph.py" \
+    --behaviors "$FULL/train/behaviors.tsv" --output "$RUNS/adressa-graph.json" --k 8 \
+  | python -c '
+import json, sys
+report = json.load(sys.stdin)
+print("{:<16}{:>12}{:>12}{:>14}".format("method", "Head", "singleton", "replacement"))
+for row in report["results"]:
+    label = row["method"] if row["lambda"] is None else "%s l=%g" % (row["method"], row["lambda"])
+    print("{:<16}{:>12.4f}{:>12.4f}{:>14.4f}".format(
+        label, row["head_neighbor_ratio"], row["singleton_ratio"], row["replacement_rate"]))
+'
+
+# -------------------------------------------------------------------- training
+run_dir_for() {
+  local method="$1" weight="$2"
+  local name="adressa-1week-${method}-lambda${LAMBDA}-seed${SEED}-val$((VAL_IMPRESSIONS / 1000))k-e${EPOCHS}"
+  if [ "$weight" = none ]; then
+    printf '%s/%s' "$RUNS" "$name"
+  else
+    printf '%s/%s-w%s' "$RUNS" "$name" "$weight"
+  fi
+}
+
+finished() {
+  python - "$1" <<'PY'
+import sys, pathlib, torch
+last = pathlib.Path(sys.argv[1]) / 'last.pt'
+if not last.is_file():
+    raise SystemExit(1)
+state = torch.load(last, map_location='cpu', weights_only=False)
+raise SystemExit(0 if state['progress']['finished'] else 1)
+PY
+}
+
+for arm in $ARMS; do
+  method="${arm%%:*}"
+  weight="${arm##*:}"
+  out="$(run_dir_for "$method" "$weight")"
+
+  if finished "$out"; then
+    say "skip (already finished): $(basename "$out")"
+    continue
+  fi
+
+  cmd=(python "$REPO/scripts/run_experiment.py"
+       --dataset adressa-1week --method "$method" --edge-weight "$weight"
+       --lambda "$LAMBDA" --seed "$SEED"
+       --data-dir "$DATA" --output "$out"
+       --save-every 1000 --val-steps "$VAL_STEPS"
+       --epochs "$EPOCHS" --val-skip-epochs "$VAL_SKIP_EPOCHS")
+
+  if [ -f "$out/last.pt" ]; then
+    cmd+=(--resume)
+    say "resuming: $(basename "$out")"
+  else
+    # The runner refuses to overwrite a run directory. A directory without last.pt
+    # is a start that died before its first checkpoint, so there is nothing to keep.
+    # `if` rather than `[ ... ] && { ... }`: under `set -e` a false test as a bare
+    # statement ends the script.
+    if [ -d "$out" ]; then
+      say "discarding a start with no checkpoint: $(basename "$out")"
+      rm -rf "$out"
+    fi
+    [ -f "$DATA/experiment-cache.json" ] || cmd+=(--prepare)
+    say "starting: $(basename "$out")"
+  fi
+
+  "${cmd[@]}"
+  say "done: $(basename "$out")"
+done
+
+# ------------------------------------------------------------------ comparison
+base="$(run_dir_for count none)/val-best.jsonl"
+say 'best validation per arm'
+for arm in $ARMS; do
+  out="$(run_dir_for "${arm%%:*}" "${arm##*:}")"
+  if [ -f "$out/val-best.json" ]; then
+    printf '%-14s %s\n' "$arm" "$(cat "$out/val-best.json" | tr -d '\n')"
+  else
+    printf '%-14s (missing)\n' "$arm"
+  fi
+done
+
+for arm in $ARMS; do
+  # A bare `[ ... ] && continue` would end the script under `set -e` on the arms
+  # where the test is false.
+  if [ "$arm" = "count:none" ]; then continue; fi
+  treat="$(run_dir_for "${arm%%:*}" "${arm##*:}")/val-best.jsonl"
+  [ -f "$base" ] && [ -f "$treat" ] || { echo "skip paired comparison for $arm (missing predictions)"; continue; }
+  paired="$RUNS/adressa-paired-${arm/:/-w}-e${EPOCHS}-seed${SEED}.json"
+  say "paired bootstrap: $arm vs count:none"
+  python "$REPO/scripts/compare_runs.py" --baseline "$base" --treatment "$treat" --output "$paired"
+done
+
+say 'all arms complete'

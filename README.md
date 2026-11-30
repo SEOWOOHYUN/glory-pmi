@@ -174,6 +174,37 @@ python scripts/audit_graph.py \
 
 Count, PPMI, shrinkage λ∈{1,5,20,100}의 이웃 평균 log 인기도, Head 비율, Count 대비 교체율, 1회 관측 간선 비율, 0점 fallback 비율을 기록합니다. 그래프 결과만으로 추천 정확도나 최종 추천 편향이 개선됐다고 결론 내리지 않습니다.
 
+## RunPod 등 단독 GPU 머신에서 돌리기 (`scripts/run_runpod.sh`)
+
+Colab 은 런타임이 반복해서 끊겨 장시간 학습에 적합하지 않았습니다. 브라우저 세션에 묶이지 않는 머신에서는 이 스크립트 하나로 끝납니다.
+
+```bash
+cd /workspace
+git clone -b feat/pmi-edge-weighted-aggregation https://github.com/SEOWOOHYUN/glory-pmi.git
+cd glory-pmi
+nohup bash scripts/run_runpod.sh > /workspace/glory.log 2>&1 &
+tail -f /workspace/glory.log
+```
+
+`nohup` 이 중요합니다. 없으면 SSH 연결이 끊길 때 학습도 같이 죽습니다(`tmux` 도 됩니다).
+
+다운로드·전처리·검증 축소·그래프 감사·세 arm 학습·짝지은 비교까지 순서대로 수행하며, **모든 단계가 멱등**입니다. 중간에 끊겨도 다시 실행하면 `last.pt` 에서 이어지고, 이미 끝난 arm 은 건너뜁니다.
+
+환경변수로 조정합니다(비교하는 arm 끼리는 반드시 같은 값이어야 합니다).
+
+| 변수 | 기본값 | 설명 |
+|---|---|---|
+| `STORE` | `/workspace/glory-pmi-store` | 데이터·결과 위치. 영구 볼륨에 두세요 |
+| `ARMS` | `count:none count:ppmi ppmi:none` | `method:edge_weight` 쌍, 실행 순서대로 |
+| `EPOCHS` / `VAL_SKIP_EPOCHS` | `2` / `1` | `VAL_SKIP_EPOCHS < EPOCHS` 여야 합니다 |
+| `VAL_STEPS` / `VAL_IMPRESSIONS` | `5000` / `50000` | 검증 간격과 검증 표본 크기 |
+| `SKIP_INSTALL` | — | `1` 이면 의존성 설치를 건너뜁니다 |
+
+**GPU 선택:** 이 작업은 GPU 를 다 쓰지 못합니다. 학습 데이터로더가 `num_workers=0` 이고
+(`TrainGraphDataset` 이 worker 분할이 없는 `IterableDataset` 이라 올리면 샘플이 중복됩니다)
+검증은 `batch_size=1` 이라 지연 시간에 묶입니다. T4 에서 약 10 it/s 였고, L4 급이면 충분합니다.
+49,702 스텝 기준 arm 당 학습 약 83분 + 검증 6회 약 37분 = 약 2시간, 3 arm 에 약 6시간입니다.
+
 ## PMI를 선택이 아니라 영향력으로 (`--edge-weight`)
 
 상류 GLORY는 `GatedGraphConv(aggr='add')`를 **`edge_weight` 없이** 호출합니다. 그래서 상위 8개에 뽑히고 나면 1회 관측된 전이와 500회 관측된 전이가 **똑같은 메시지**를 보냅니다. PMI는 순위에만 들어가고 집계에는 전혀 들어가지 않습니다.
