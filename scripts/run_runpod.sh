@@ -59,10 +59,25 @@ if [ "${SKIP_INSTALL:-0}" != "1" ]; then
     echo '  pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu126'
     exit 1
   }
+  # scikit-learn, pandas and tqdm ship with Colab, so a Colab run never revealed
+  # that they were missing here. A bare CUDA image has none of them.
   pip install -q torch-geometric==2.6.1 nltk==3.9.1 omegaconf==2.3.0 \
-      hydra-core==1.3.2 wandb==0.19.11 pyrootutils==1.0.4
+      hydra-core==1.3.2 wandb==0.19.11 pyrootutils==1.0.4 \
+      scikit-learn==1.6.1 pandas==2.2.3 tqdm==4.67.1
   pip freeze > "$STORE/environment-lock.txt"
 fi
+
+# Fail in seconds on a missing package rather than after the data preparation.
+say 'checking imports'
+python - <<'PY'
+import importlib.util, sys
+missing = [m for m in ('hydra', 'nltk', 'numpy', 'omegaconf', 'pandas', 'pyrootutils',
+                       'sklearn', 'torch', 'torch_geometric', 'tqdm', 'wandb')
+           if importlib.util.find_spec(m) is None]
+if missing:
+    sys.exit('missing packages: %s - rerun without SKIP_INSTALL=1' % ', '.join(missing))
+print('all imports present')
+PY
 
 python - <<'PY'
 import torch
