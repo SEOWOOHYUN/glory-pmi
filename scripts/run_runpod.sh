@@ -15,7 +15,8 @@
 # Knobs (environment variables, all optional):
 #   STORE=/workspace/glory-pmi-store   data and results live here; keep it on the volume
 #   EPOCHS=2  VAL_SKIP_EPOCHS=1  VAL_STEPS=5000  VAL_IMPRESSIONS=50000  SEED=3407
-#   ARMS="count:none count:ppmi ppmi:none"   method:edge_weight pairs, in order
+#   ARMS="count:none count:ppmi ppmi:none"   method:edge_weight pairs, in order;
+#                                      ARMS="" prepares the data and trains nothing
 #   SKIP_INSTALL=1                     reuse an environment you already installed
 #   STOP_WHEN_DONE=1                   stop the pod when the run ends, for an
 #                                      unattended overnight run (keeps the volume)
@@ -32,7 +33,9 @@ EPOCHS="${EPOCHS:-2}"
 VAL_SKIP_EPOCHS="${VAL_SKIP_EPOCHS:-1}"
 VAL_STEPS="${VAL_STEPS:-5000}"
 VAL_IMPRESSIONS="${VAL_IMPRESSIONS:-50000}"
-ARMS="${ARMS:-count:none count:ppmi ppmi:none}"
+# `${ARMS-...}`, not `${ARMS:-...}`: an explicitly empty ARMS must mean "no arms,
+# just prepare the data", and `:-` would quietly restore the default instead.
+ARMS="${ARMS-count:none count:ppmi ppmi:none}"
 LAMBDA="${LAMBDA:-5}"
 STOP_WHEN_DONE="${STOP_WHEN_DONE:-0}"
 MAX_HOURS="${MAX_HOURS:-12}"
