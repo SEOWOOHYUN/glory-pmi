@@ -2,6 +2,7 @@ import os.path
 import math
 import json
 import shutil
+import time
 from itertools import islice
 from pathlib import Path
 
@@ -45,6 +46,14 @@ def train(model, optimizer, scaler, scheduler, dataloader, local_rank, cfg, earl
                      warmup_ratio=cfg.warmup_ratio, val_steps=cfg.val_steps,
                      val_skip_epochs=cfg.val_skip_epochs, early_stop_patience=cfg.early_stop_patience,
                      npratio=cfg.npratio, dropout=cfg.dropout_probability) if interval else None
+    # A wall-clock budget for one sitting: save and leave cleanly instead of being
+    # killed mid-step. It is deliberately NOT part of `signature`, so chunks of
+    # different lengths still resume each other. max_steps is in the signature, so
+    # capping steps per chunk instead would make the next resume fail.
+    budget = 60 * (getattr(cfg, 'time_budget_minutes', 0) or 0)
+    if budget and not interval:
+        raise ValueError('time_budget_minutes needs save_every, or the chunk would leave '
+                         'nothing to resume from')
     start = 0
     iterator = iter(dataloader)
     if getattr(cfg, 'resume', False):
@@ -65,6 +74,11 @@ def train(model, optimizer, scaler, scheduler, dataloader, local_rank, cfg, earl
         sum_auc.fill_(state['sum_auc'])
         early_stopping.__dict__.update(state['early_stopping'])
         print(f'Resumed minibatch {start}/{max_steps}', flush=True)
+
+    # Started after the resume replay above, so a chunk always makes real progress:
+    # on a slow replay a wall-clock budget could otherwise expire having trained
+    # nothing, and every later chunk would repeat that same replay forever.
+    started = time.monotonic()
 
     def persist(step, finished=False):
         if not interval:
@@ -140,6 +154,13 @@ def train(model, optimizer, scaler, scheduler, dataloader, local_rank, cfg, earl
         if interval and (cnt % interval == 0 or cnt == max_steps):
             persist(cnt, finished=cnt == max_steps)
 
+        # After the save above, so the two never disagree about `finished`.
+        if budget and cnt < max_steps and time.monotonic() - started >= budget:
+            persist(cnt, finished=False)
+            print(f'Time budget of {budget / 60:g} min reached at minibatch {cnt}/{max_steps}. '
+                  f'Rerun the same command with --resume to continue.', flush=True)
+            return
+
 
 def val(model, local_rank, cfg):
     return evaluate(model, local_rank, cfg, 'val')
@@ -209,6 +230,8 @@ def main(cfg: DictConfig):
         raise ValueError('epochs, batch size and accumulation steps must be positive')
     if cfg.max_steps is not None and cfg.max_steps < 1:
         raise ValueError('max_steps must be positive')
+    if (getattr(cfg, 'time_budget_minutes', 0) or 0) < 0:
+        raise ValueError('time_budget_minutes must not be negative')
     output = Path(cfg.result_dir or cfg.path.pred_dir)
     output.mkdir(parents=True, exist_ok=True)
     OmegaConf.save(cfg, output / 'config.yaml', resolve=True)

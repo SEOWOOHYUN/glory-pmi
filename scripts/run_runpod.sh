@@ -17,6 +17,9 @@
 #   EPOCHS=2  VAL_SKIP_EPOCHS=1  VAL_STEPS=5000  VAL_IMPRESSIONS=50000  SEED=3407
 #   ARMS="count:none count:ppmi ppmi:none"   method:edge_weight pairs, in order
 #   SKIP_INSTALL=1                     reuse an environment you already installed
+#   STOP_WHEN_DONE=1                   stop the pod when the run ends, for an
+#                                      unattended overnight run (keeps the volume)
+#   MAX_HOURS=12                       with STOP_WHEN_DONE, stop even if it hangs
 #
 # Every arm must share the same knobs, or the arms stop being comparable.
 
@@ -31,6 +34,8 @@ VAL_STEPS="${VAL_STEPS:-5000}"
 VAL_IMPRESSIONS="${VAL_IMPRESSIONS:-50000}"
 ARMS="${ARMS:-count:none count:ppmi ppmi:none}"
 LAMBDA="${LAMBDA:-5}"
+STOP_WHEN_DONE="${STOP_WHEN_DONE:-0}"
+MAX_HOURS="${MAX_HOURS:-12}"
 
 ARCHIVE_URL="https://reclab.idi.ntnu.no/dataset/one_week.tar.gz"
 ARCHIVE_BYTES=1414905649
@@ -50,6 +55,60 @@ say() { printf '\n=== %s — %s\n' "$(date -u '+%H:%M:%SZ')" "$*"; }
 file_size() { stat -c%s "$1" 2>/dev/null || stat -f%z "$1" 2>/dev/null || echo 0; }
 
 mkdir -p "$STORE/downloads" "$STORE/data" "$RUNS"
+
+# ------------------------------------------------- stopping the pod when done
+# For an unattended overnight run: release the GPU as soon as the work ends, so
+# a finished job does not keep billing until someone wakes up. Stopping keeps the
+# volume (and its storage charge); it does not delete anything.
+#
+# Whether runpodctl works inside a pod without an API key is not documented, and
+# the subcommand order differs between versions, so try every route and say so
+# loudly if none worked rather than leaving a silent, billing GPU.
+WATCHDOG=''
+
+stop_pod() {
+  local id="${RUNPOD_POD_ID:-}"
+  if [ -z "$id" ]; then
+    echo '!!! RUNPOD_POD_ID is not set, so this script cannot stop the pod.'
+    echo '!!! Stop it yourself in the RunPod console — the GPU is still billing.'
+    return 1
+  fi
+  runpodctl stop pod "$id" && return 0
+  runpodctl pod stop "$id" && return 0
+  if [ -n "${RUNPOD_API_KEY:-}" ]; then
+    curl -fsS -X POST -H "Authorization: Bearer $RUNPOD_API_KEY" \
+         "https://rest.runpod.io/v1/pods/$id/stop" && return 0
+  fi
+  echo '!!! COULD NOT STOP THE POD. Stop it in the RunPod console.'
+  echo '!!! The GPU is still billing.'
+  return 1
+}
+
+on_exit() {
+  local code=$?
+  [ -n "$WATCHDOG" ] && kill "$WATCHDOG" 2>/dev/null || true
+  say "run ended with exit status $code — stopping the pod"
+  stop_pod || true
+}
+
+if [ "$STOP_WHEN_DONE" = '1' ]; then
+  if [ -z "${RUNPOD_POD_ID:-}" ]; then
+    echo 'STOP_WHEN_DONE=1 but RUNPOD_POD_ID is not set — refusing to start,'
+    echo 'because the pod would run until the balance ran out. Unset'
+    echo 'STOP_WHEN_DONE and stop the pod yourself, or run this inside a RunPod pod.'
+    exit 1
+  fi
+  command -v runpodctl >/dev/null 2>&1 \
+    || echo 'note: runpodctl is not installed; will fall back to the REST API'
+  say "will stop pod $RUNPOD_POD_ID when this ends (budget ${MAX_HOURS}h)"
+  trap on_exit EXIT
+  # A crash is covered by the trap; a hang is not, so cap the wall clock too.
+  ( sleep "$((MAX_HOURS * 3600))"
+    say "watchdog: the ${MAX_HOURS}h budget is spent, stopping the pod"
+    stop_pod || true ) &
+  WATCHDOG=$!
+  disown "$WATCHDOG" 2>/dev/null || true  # keep the kill out of the log
+fi
 
 # ---------------------------------------------------------------- dependencies
 if [ "${SKIP_INSTALL:-0}" != "1" ]; then

@@ -57,6 +57,13 @@ def parser():
     p.add_argument('--dry-run', action='store_true')
     p.add_argument('--max-steps', type=positive_int,
                    help='cap training minibatches for a trial; final validation still runs')
+    p.add_argument('--time-budget', type=positive_int, metavar='MINUTES',
+                   help='train for at most this many minutes, then write a checkpoint and exit '
+                        'cleanly, for running a long arm in sittings. Rerun with --resume to '
+                        'continue; the value may differ between chunks because it is not part '
+                        'of the resume signature. Time is counted from the first minibatch of '
+                        'the chunk, so a resume replay does not eat the budget. Unlike '
+                        '--max-steps, this does not change max_steps and so keeps resume valid.')
     return p
 
 
@@ -78,6 +85,7 @@ def build_command(args, data, output, positives, val_len, test_len):
             f'reprocess={str(args.prepare).lower()}', 'export_predictions=true',
             f'eval_only={str(args.checkpoint is not None).lower()}', f'eval_split={args.split}',
             f'max_steps={args.max_steps if args.max_steps is not None else "null"}',
+            f'+time_budget_minutes={args.time_budget or 0}',
             f'checkpoint_path={args.checkpoint.resolve() if args.checkpoint else "null"}']
 
 

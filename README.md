@@ -205,6 +205,37 @@ tail -f /workspace/glory.log
 검증은 `batch_size=1` 이라 지연 시간에 묶입니다. T4 에서 약 10 it/s 였고, L4 급이면 충분합니다.
 49,702 스텝 기준 arm 당 학습 약 83분 + 검증 6회 약 37분 = 약 2시간, 3 arm 에 약 6시간입니다.
 
+## 시간 단위로 끊어서 학습하기 (`--time-budget`)
+
+GPU를 한 번에 몇 시간씩 잡아둘 수 없을 때, 한 arm을 여러 번에 나눠 돌립니다.
+`--time-budget <분>` 은 그 시간만큼 학습한 뒤 체크포인트를 쓰고 **정상 종료**합니다.
+다음에 `--resume` 을 붙여 다시 실행하면 이어집니다.
+
+```bash
+# 60분 학습 후 저장하고 종료
+python scripts/run_experiment.py --dataset adressa-1week --method count \
+    --edge-weight ppmi --data-dir <데이터> --output <런디렉터리> \
+    --epochs 2 --val-skip-epochs 1 --val-steps 5000 --time-budget 60
+
+# 다음 조각 (길이는 달라도 됩니다)
+python scripts/run_experiment.py ... --time-budget 90 --resume
+```
+
+조각 길이는 조각마다 달라도 됩니다. `--time-budget` 은 재개 서명에 들어가지 않기 때문입니다.
+
+**`--max-steps` 로 끊으면 안 됩니다.** `max_steps` 는 재개 서명의 일부라
+(`src/main.py`), 조각마다 값이 달라지면 다음 `--resume` 이 서명 불일치로 실패합니다.
+`--max-steps` 는 한 번에 끝내는 소규모 시험용입니다.
+
+시간은 그 조각의 **첫 미니배치부터** 셉니다. 재개할 때 데이터로더를 에폭 시작부터
+되감는 시간이 예산을 먹지 않게 하기 위해서입니다. 되감지 않고 예산만 흐르면
+아무것도 학습하지 못한 채 같은 자리에 머무는 조각이 무한히 반복될 수 있습니다.
+따라서 조각의 실제 소요 시간은 `되감기 + 예산` 이고, 에폭 안에서 뒤로 갈수록
+되감기가 길어집니다. 조각은 길수록 효율적입니다.
+
+주피터에서 돌릴 때는 `notebooks/RunPod_Adressa_1week.ipynb` 의 5번 셀을 반복
+실행하면 됩니다. 끝나지 않은 첫 arm을 알아서 골라 이어서 돌립니다.
+
 ## PMI를 선택이 아니라 영향력으로 (`--edge-weight`)
 
 상류 GLORY는 `GatedGraphConv(aggr='add')`를 **`edge_weight` 없이** 호출합니다. 그래서 상위 8개에 뽑히고 나면 1회 관측된 전이와 500회 관측된 전이가 **똑같은 메시지**를 보냅니다. PMI는 순위에만 들어가고 집계에는 전혀 들어가지 않습니다.

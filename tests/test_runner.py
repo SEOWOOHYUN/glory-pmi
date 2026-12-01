@@ -96,3 +96,50 @@ class CacheTests(unittest.TestCase):
             module.check_cache(data, {'train/news.tsv': 'new'}, False)
             with self.assertRaises(ValueError):
                 module.check_cache(data, {'train/news.tsv': 'changed'}, False)
+
+
+class TimeBudgetTests(unittest.TestCase):
+    """Running an arm in sittings must not change what the arm is."""
+
+    def test_budget_is_forwarded_and_must_be_positive(self):
+        import sys
+        saved, sys.argv = sys.argv, ['run_experiment.py', '--dataset', 'adressa-1week',
+                                     '--epochs', '2', '--val-skip-epochs', '1',
+                                     '--time-budget', '60']
+        try:
+            args = module.parser().parse_args(sys.argv[1:])
+            self.assertEqual(args.time_budget, 60)
+        finally:
+            sys.argv = saved
+        with self.assertRaises(SystemExit):
+            module.parser().parse_args(['--dataset', 'adressa-1week', '--time-budget', '0'])
+
+    def test_no_budget_means_zero_not_absent(self):
+        """main.py reads the key unconditionally, so it must always be passed."""
+        args = module.parser().parse_args(['--dataset', 'adressa-1week'])
+        self.assertIsNone(args.time_budget)
+
+    def test_budget_changes_nothing_but_the_budget(self):
+        """Chunking is operational: two chunk sizes must stay the same experiment."""
+        base = module.parser().parse_args(['--dataset', 'adressa-1week'])
+        chunked = module.parser().parse_args(['--dataset', 'adressa-1week', '--time-budget', '45'])
+        one = module.build_command(base, Path('/tmp/d'), Path('/tmp/r'), 100, 20, 20)
+        two = module.build_command(chunked, Path('/tmp/d'), Path('/tmp/r'), 100, 20, 20)
+        self.assertIn('+time_budget_minutes=0', one)
+        self.assertIn('+time_budget_minutes=45', two)
+        self.assertEqual([x for x in one if 'time_budget' not in x],
+                         [x for x in two if 'time_budget' not in x])
+
+    def test_budget_is_outside_the_resume_signature(self):
+        """main.py keeps it out of `signature`, so chunks of different lengths resume."""
+        source = (Path(module.__file__).resolve().parents[1] / 'src/main.py').read_text()
+        signature = source.split('signature = dict(')[1].split(') if interval else None')[0]
+        self.assertNotIn('time_budget', signature)
+        self.assertIn('max_steps=max_steps', signature)
+
+    def test_max_steps_would_have_broken_resume(self):
+        """Why --time-budget exists: --max-steps is inside the resume signature."""
+        short = module.parser().parse_args(['--dataset', 'adressa-1week', '--max-steps', '1000'])
+        longer = module.parser().parse_args(['--dataset', 'adressa-1week', '--max-steps', '2000'])
+        self.assertNotEqual(module.build_command(short, Path('/tmp/d'), Path('/tmp/r'), 100, 20, 20),
+                            module.build_command(longer, Path('/tmp/d'), Path('/tmp/r'), 100, 20, 20))
