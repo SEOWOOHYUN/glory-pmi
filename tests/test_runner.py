@@ -143,3 +143,60 @@ class TimeBudgetTests(unittest.TestCase):
         longer = module.parser().parse_args(['--dataset', 'adressa-1week', '--max-steps', '2000'])
         self.assertNotEqual(module.build_command(short, Path('/tmp/d'), Path('/tmp/r'), 100, 20, 20),
                             module.build_command(longer, Path('/tmp/d'), Path('/tmp/r'), 100, 20, 20))
+
+
+class ArchitectureTests(unittest.TestCase):
+    """--model picks the architecture; NRMS is the contextual baseline."""
+
+    def command(self, *argv):
+        args = module.parser().parse_args(list(argv))
+        return args, module.build_command(args, Path('/tmp/d'), Path('/tmp/r'), 100, 20, 20)
+
+    def test_glory_is_the_default_and_keeps_two_hops(self):
+        _, command = self.command('--dataset', 'adressa-1week')
+        self.assertIn('model=GLORY', command)
+        self.assertIn('model.k_hops=2', command)
+        self.assertNotIn('model.use_entity=false', command)
+
+    def test_nrms_drops_the_graph_and_the_entity_tower(self):
+        """The dataset config sets model.* last, so these must be overridden here."""
+        _, command = self.command('--dataset', 'adressa-1week', '--model', 'NRMS')
+        self.assertIn('model=NRMS', command)
+        self.assertIn('model.k_hops=0', command)
+        self.assertIn('model.use_entity=false', command)
+
+    def test_hops_are_set_exactly_once(self):
+        """Two model.k_hops overrides would leave the effective value to argv order."""
+        for argv in (['--dataset', 'adressa-1week'],
+                     ['--dataset', 'adressa-1week', '--model', 'NRMS'],
+                     ['--dataset', 'mind-small', '--model', 'NRMS']):
+            with self.subTest(argv=argv):
+                _, command = self.command(*argv)
+                hops = [x for x in command if x.startswith('model.k_hops')]
+                self.assertEqual(len(hops), 1, hops)
+
+    def test_nrms_matches_the_colab_baseline_overrides(self):
+        """The MIND-small NRMS run was launched with exactly these four."""
+        _, command = self.command('--dataset', 'mind-small', '--model', 'NRMS')
+        for override in ('model=NRMS', 'model.use_entity=false',
+                         'model.k_hops=0', 'neighbor_method=count'):
+            self.assertIn(override, command)
+
+    def test_run_names_do_not_collide_between_architectures(self):
+        """Both arms use --method count, so the name has to carry the model."""
+        names = set()
+        for model in ('GLORY', 'NRMS'):
+            args = module.parser().parse_args(['--dataset', 'adressa-1week',
+                                               '--model', model])
+            name = (f'{args.dataset}-{args.method}-lambda{args.shrinkage:g}'
+                    f'-seed{args.seed}')
+            if args.model != 'GLORY':
+                name = (f'{args.dataset}-{args.model}-{args.method}'
+                        f'-lambda{args.shrinkage:g}-seed{args.seed}')
+            names.add(name)
+        self.assertEqual(len(names), 2, names)
+
+    def test_only_known_architectures_are_accepted(self):
+        with self.assertRaises(SystemExit):
+            module.parser().parse_args(['--dataset', 'adressa-1week',
+                                        '--model', 'LSTUR'])

@@ -32,6 +32,11 @@ def parser():
                         'other value additionally multiplies each message by the normalised '
                         'score, so the strength of a transition reaches the aggregation rather '
                         'than only its rank. Shares --lambda with --method.')
+    p.add_argument('--model', choices=['GLORY', 'NRMS'], default='GLORY',
+                   help='which architecture to train. NRMS is the contextual baseline: '
+                        'it reuses GLORY data loading so it sees the same training '
+                        'samples and the same validation impressions, but reads no graph '
+                        'edges, so --method and --edge-weight make no difference to it.')
     p.add_argument('--lambda', dest='shrinkage', type=float, default=5)
     p.add_argument('--seed', type=int, default=3407)
     p.add_argument('--data-dir', type=Path)
@@ -69,14 +74,21 @@ def parser():
 
 def build_command(args, data, output, positives, val_len, test_len):
     config = 'small' if args.dataset == 'mind-small' else 'adressa'
+    # The dataset config sets model.* after the model config, so k_hops and
+    # use_entity have to be overridden here rather than in configs/model/NRMS.yaml.
+    # NRMS has no graph and no entity tower; without these the dataset config's
+    # own model.* values would still ask the loader for 2-hop neighbours.
+    extra = ['model.k_hops=0', 'model.use_entity=false'] if args.model == 'NRMS' \
+        else ['model.k_hops=2']
     return [sys.executable, str(ROOT / 'src/main.py'), '--config-name', config,
+            f'model={args.model}', *extra,
             f'dataset.dataset_dir={data}', f'result_dir={output}',
             f'path.ckp_dir={output / "checkpoints"}', f'path.pred_dir={output}',
             f'neighbor_method={args.method}', f'pmi_lambda={args.shrinkage}',
             f'edge_weight={args.edge_weight}',
             f'seed={args.seed}', 'batch_size=16', 'accumulation_steps=2',
             'optimizer.lr=0.0002', f'num_epochs={args.epochs}', 'gpu_num=1', 'npratio=4',
-            'model.num_neighbors=8', 'model.k_hops=2', 'model.directed=true',
+            'model.num_neighbors=8', 'model.directed=true',
             'model.use_graph_type=0', 'model.head_num=20', 'model.head_dim=20',
             'dropout_probability=0.2', 'warmup_ratio=0.1', 'early_stop_patience=5',
             f'val_skip_epochs={args.val_skip_epochs}', f'val_steps={args.val_steps}', 'num_workers=0',
@@ -126,6 +138,8 @@ def main():
     folder = 'MINDsmall' if args.dataset == 'mind-small' else 'AdressaSmall'
     data = (args.data_dir or ROOT / 'data' / folder).resolve()
     run_name = f'{args.dataset}-{args.method}-lambda{args.shrinkage:g}-seed{args.seed}'
+    if args.model != 'GLORY':
+        run_name = f'{args.dataset}-{args.model}-{args.method}-lambda{args.shrinkage:g}-seed{args.seed}'
     if args.edge_weight != 'none':
         run_name += f'-w{args.edge_weight}'
     if args.checkpoint:
@@ -159,7 +173,8 @@ def main():
     check_cache(data, files, args.prepare)
     fingerprint = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
     command.append(f'data_fingerprint={fingerprint}')
-    manifest = {'dataset': args.dataset, 'method': args.method, 'lambda': args.shrinkage,
+    manifest = {'dataset': args.dataset, 'model': args.model,
+                'method': args.method, 'lambda': args.shrinkage,
                 'edge_weight': args.edge_weight,
                 'seed': args.seed, 'command': command, 'training': info, 'files_sha256': files,
                 'git_commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),

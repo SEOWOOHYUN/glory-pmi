@@ -37,6 +37,11 @@ VAL_IMPRESSIONS="${VAL_IMPRESSIONS:-50000}"
 # just prepare the data", and `:-` would quietly restore the default instead.
 ARMS="${ARMS-count:none count:ppmi ppmi:none}"
 LAMBDA="${LAMBDA:-5}"
+# GLORY, or NRMS for the contextual baseline. NRMS reuses the same data loading,
+# so it sees the same training samples and the same validation impressions, but
+# reads no graph edges: ARMS still names method:weight pairs and they make no
+# difference to it, so run it as ARMS="count:none".
+MODEL="${MODEL:-GLORY}"
 STOP_WHEN_DONE="${STOP_WHEN_DONE:-0}"
 MAX_HOURS="${MAX_HOURS:-12}"
 
@@ -53,6 +58,8 @@ export WANDB_MODE=disabled
 export PYTHONUNBUFFERED=1
 
 say() { printf '\n=== %s — %s\n' "$(date -u '+%H:%M:%SZ')" "$*"; }
+
+[ "$MODEL" = GLORY ] || say "model: $MODEL (contextual baseline, no graph)"
 
 # GNU stat on Linux, BSD stat on macOS, so that a dry run on a laptop behaves.
 file_size() { stat -c%s "$1" 2>/dev/null || stat -f%z "$1" 2>/dev/null || echo 0; }
@@ -190,6 +197,10 @@ for row in report["results"]:
 run_dir_for() {
   local method="$1" weight="$2"
   local name="adressa-1week-${method}-lambda${LAMBDA}-seed${SEED}-val$((VAL_IMPRESSIONS / 1000))k-e${EPOCHS}"
+  # Both architectures run as method=count, so the directory has to say which.
+  if [ "$MODEL" != GLORY ]; then
+    name="adressa-1week-${MODEL}-${method}-lambda${LAMBDA}-seed${SEED}-val$((VAL_IMPRESSIONS / 1000))k-e${EPOCHS}"
+  fi
   if [ "$weight" = none ]; then
     printf '%s/%s' "$RUNS" "$name"
   else
@@ -219,7 +230,8 @@ for arm in $ARMS; do
   fi
 
   cmd=(python "$REPO/scripts/run_experiment.py"
-       --dataset adressa-1week --method "$method" --edge-weight "$weight"
+       --dataset adressa-1week --model "$MODEL"
+       --method "$method" --edge-weight "$weight"
        --lambda "$LAMBDA" --seed "$SEED"
        --data-dir "$DATA" --output "$out"
        --save-every 1000 --val-steps "$VAL_STEPS"
