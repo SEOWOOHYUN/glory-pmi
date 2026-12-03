@@ -1,0 +1,19 @@
+{
+  "evaluated_impressions": 50000,
+  "auc": 0.860633,
+  "auc_valid_count": 50000,
+  "mrr": 0.6601883874053363,
+  "mrr_valid_count": 50000,
+  "ndcg5": 0.6758455867383203,
+  "ndcg5_valid_count": 50000,
+  "ndcg10": 0.7116710987356937,
+  "ndcg10_valid_count": 50000,
+  "head_ratio10": 0.198338,
+  "head_ratio10_valid_count": 50000,
+  "candidate_head_ratio": 0.11347714285714285,
+  "candidate_head_ratio_valid_count": 50000,
+  "head_amplification10": 0.08486085714285715,
+  "head_amplification10_valid_count": 50000,
+  "candidates_gt10_count": 50000,
+  "head_amplification10_candidates_gt10": 0.08486085714285715
+}

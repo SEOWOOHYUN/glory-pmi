@@ -1,0 +1,29 @@
+All four manifests record  git_dirty: true.
+This file documents what the uncommitted change actually was.
+
+The RunPod notebook is a TRACKED file. Running its cells makes Jupyter save
+the cell outputs back into notebooks/RunPod_Adressa_Final.ipynb, so
+`git status --porcelain` is non-empty from that alone. run_experiment.py sets
+git_dirty from exactly that command (scripts/run_experiment.py:181), and it
+counts untracked files too.
+
+Evidence that nothing else differed, reconstructed from the notebook the user
+downloaded off the pod after the run (~/Downloads/RunPod_Adressa_Final.ipynb):
+
+  cells in commit 9a93a50 : 26
+  cells in the executed copy : 27
+  cells whose `source` differs : none
+  cells differing only in `outputs` / `execution_count` :
+      2, 4, 6, 8, 10, 11, 13, 15, 17, 19, 20, 22
+  the 27th cell : an empty code cell Jupyter appends at the end
+                  (source == [], outputs == [])
+
+So every code cell is byte-identical to the committed notebook, and the
+training code under src/ and scripts/ was the committed 9a93a50. The dirty
+flag reflects saved outputs, not a code change.
+
+Caveat, stated plainly: this is strong evidence, not proof. The manifest
+records only a boolean, so an edit to a file whose working copy was not
+downloaded cannot be excluded from the artifacts alone. The notebook does
+`git fetch && git checkout && git reset --hard origin/<branch> && git clean -fd`
+in cell 2 before anything runs, which is why a code edit is unlikely.
