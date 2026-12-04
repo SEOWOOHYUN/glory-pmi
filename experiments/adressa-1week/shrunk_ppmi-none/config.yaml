@@ -1,0 +1,86 @@
+path:
+  root_dir: /workspace/glory-pmi
+  data_dir: /workspace/glory-pmi/data
+  log_dir: /workspace/glory-pmi/logs
+  ckp_dir: /workspace/glory-pmi-store/runs/adressa-1week-shrunk_ppmi-lambda5-seed3407-val50k-e2/checkpoints
+  pred_dir: /workspace/glory-pmi-store/runs/adressa-1week-shrunk_ppmi-lambda5-seed3407-val50k-e2
+  glove_path: /workspace/glory-pmi/data/glove/glove.840B.300d.txt
+model:
+  his_size: 50
+  title_size: 30
+  abstract_size: 50
+  word_freq_threshold: 1
+  entity_size: 5
+  word_emb_dim: 300
+  category_emb_dim: 100
+  subcategory_emb_dim: 100
+  entity_emb_dim: 100
+  attention_hidden_dim: 200
+  head_num: 20
+  head_dim: 20
+  word_filter_num: 0
+  use_graph: true
+  use_entity: false
+  num_neighbors: 8
+  model_name: GLORY
+  entity_neighbors: 10
+  use_graph_type: 0
+  directed: true
+  k_hops: 2
+logger:
+  exp_name: Final_Version
+  run_name: GLORY_AdressaSmall_b16
+dataset:
+  dataset_name: AdressaSmall
+  dataset_dir: /workspace/glory-pmi-store/data/AdressaSmall-val50k
+  dataset_lang: norwegian
+  pos_count: 397615
+  train_len: 145126
+  train_divided_len: 145126
+  val_len: 50000
+  test_len: 277213
+  news_num: 20429
+  word_num: 0
+  user_num: 0
+  category_num: 0
+  subcategory_num: 0
+  train_dir: /workspace/glory-pmi-store/data/AdressaSmall-val50k/train
+  val_dir: /workspace/glory-pmi-store/data/AdressaSmall-val50k/val
+  test_dir: /workspace/glory-pmi-store/data/AdressaSmall-val50k/test
+seed: 3407
+num_epochs: 2
+batch_size: 16
+npratio: 4
+accumulation_steps: 2
+train_mode: true
+val_mode: true
+num_workers: 0
+dropout_probability: 0.2
+early_stop_patience: 5
+enable_prefetch: true
+enable_shuffle: false
+log_steps: 1000
+load_checkpoint: false
+val_steps: 5000
+ml_label: experiment
+gpu_num: 1
+reprocess: true
+neighbor_method: shrunk_ppmi
+pmi_lambda: 5.0
+edge_weight: none
+eval_only: false
+eval_split: val
+checkpoint_path: null
+result_dir: /workspace/glory-pmi-store/runs/adressa-1week-shrunk_ppmi-lambda5-seed3407-val50k-e2
+max_steps: null
+export_predictions: true
+data_fingerprint: 5004231b46068fceaa95edff838e75e248c38d2d863c7e4774dd16462b4e8ebc
+optimizer:
+  lr: 0.0002
+load_mark: base_e4
+reprocess_neighbors: false
+warmup_ratio: 0.1
+val_skip_epochs: 1
+time_budget_minutes: 0
+save_every: 1000
+resume: false

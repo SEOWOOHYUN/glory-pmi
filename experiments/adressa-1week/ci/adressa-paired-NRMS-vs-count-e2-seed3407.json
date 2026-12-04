@@ -1,0 +1,62 @@
+[
+  {
+    "metric": "auc",
+    "delta": 0.006234999999999999,
+    "ci_low": 0.00501056323992506,
+    "ci_high": 0.007493904145181275,
+    "users": 20789,
+    "impressions": 50000,
+    "repeats": 2000,
+    "seed": 3407
+  },
+  {
+    "metric": "mrr",
+    "delta": 0.02269123382877872,
+    "ci_low": 0.020820564811403028,
+    "ci_high": 0.024593132230733016,
+    "users": 20789,
+    "impressions": 50000,
+    "repeats": 2000,
+    "seed": 3407
+  },
+  {
+    "metric": "ndcg5",
+    "delta": 0.015644515592522838,
+    "ci_low": 0.013577619720717223,
+    "ci_high": 0.01774723658948589,
+    "users": 20789,
+    "impressions": 50000,
+    "repeats": 2000,
+    "seed": 3407
+  },
+  {
+    "metric": "ndcg10",
+    "delta": 0.01831057264265899,
+    "ci_low": 0.016719626073236866,
+    "ci_high": 0.019950550137775087,
+    "users": 20789,
+    "impressions": 50000,
+    "repeats": 2000,
+    "seed": 3407
+  },
+  {
+    "metric": "head_ratio10",
+    "delta": 0.002682,
+    "ci_low": 0.0022403177755710027,
+    "ci_high": 0.003097610757593949,
+    "users": 20789,
+    "impressions": 50000,
+    "repeats": 2000,
+    "seed": 3407
+  },
+  {
+    "metric": "head_amplification10",
+    "delta": 0.002682,
+    "ci_low": 0.0022403177755710027,
+    "ci_high": 0.003097610757593949,
+    "users": 20789,
+    "impressions": 50000,
+    "repeats": 2000,
+    "seed": 3407
+  }
+]

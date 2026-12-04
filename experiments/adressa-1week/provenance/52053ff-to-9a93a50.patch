@@ -1,0 +1,1788 @@
+diff --git a/configs/model/NRMS.yaml b/configs/model/NRMS.yaml
+new file mode 100644
+index 0000000..3195fe8
+--- /dev/null
++++ b/configs/model/NRMS.yaml
+@@ -0,0 +1,33 @@
++defaults:
++  - default
++  - _self_
++
++# NRMS baseline on the GLORY data pipeline.
++# use_graph stays true only so that the loader builds the same batches and
++# validation impressions as GLORY; the NRMS model never reads graph edges.
++# Note: configs/small.yaml sets model.use_entity / k_hops / num_neighbors after
++# this file, so pass model.use_entity=false model.k_hops=0 on the command line.
++model_name: NRMS
++use_graph: true
++use_entity: false
++k_hops: 0
++directed: true
++use_graph_type: 0
++num_neighbors: 8
++entity_neighbors: 10
++
++his_size: 50
++title_size: 30
++abstract_size: 50
++word_freq_threshold: 1
++entity_size: 5
++
++word_emb_dim: 300
++category_emb_dim: 100
++subcategory_emb_dim: 100
++entity_emb_dim: 100
++
++attention_hidden_dim: 200
++head_num: 20
++head_dim: 20
++word_filter_num: 0
+diff --git a/notebooks/RunPod_Adressa_Final.ipynb b/notebooks/RunPod_Adressa_Final.ipynb
+new file mode 100644
+index 0000000..f0b6c75
+--- /dev/null
++++ b/notebooks/RunPod_Adressa_Final.ipynb
+@@ -0,0 +1,722 @@
++{
++ "cells": [
++  {
++   "cell_type": "markdown",
++   "metadata": {},
++   "source": [
++    "# Adressa 1week — 마무리\n",
++    "\n",
++    "Adressa 에 남은 세 가지를 **한 번에** 끝냅니다. 따로 돌리면 기준선 1.5시간을\n",
++    "두 번 내게 됩니다.\n",
++    "\n",
++    "| arm | 왜 | 시간 |\n",
++    "|---|---|---|\n",
++    "| `GLORY count:none` | 기준선. 12월 예측 파일이 Pod Stop 으로 사라져서 **이게 없으면 어떤 신뢰구간도 못 냅니다** | 약 1.5h |\n",
++    "| `GLORY count:shrunk_ppmi` | 핵심 주장 (AUC +1.75%) 의 신뢰구간 | 약 2.2h |\n",
++    "| `NRMS count:none` | 선행 모델 베이스라인. Adressa 표에 없던 칸 | GLORY 보다 빠릅니다 |\n",
++    "\n",
++    "합쳐 약 **5시간**입니다. 순서대로 돕니다 — 중간에 Pod 이 죽어도 앞쪽부터\n",
++    "남습니다.\n",
++    "\n",
++    "끝나면 신뢰구간이 **세 개** 나옵니다.\n",
++    "\n",
++    "1. `count:shrunk_ppmi` vs `count:none` — 논문의 핵심\n",
++    "2. `NRMS` vs `count:none` — 선행 모델 대비\n",
++    "3. `shrunk_ppmi:none` vs `count:none` — 12월 2일에 받아 둔 예측을 되올려서\n",
++    "\n",
++    "## 올릴 파일은 (거의) 없습니다\n",
++    "\n",
++    "`src/models/NRMS.py` 와 `configs/model/NRMS.yaml` 은 이제 저장소에 있습니다.\n",
++    "Adressa 는 **GloVe 도 엔티티도 필요 없습니다** — `dataset_lang` 이 영어가\n",
++    "아니면 `load_model` 이 `glove_emb = len(word_dict)` 로 학습되는 임베딩을 씁니다\n",
++    "(`src/utils/common.py:38-41`), `configs/adressa.yaml` 은 이미\n",
++    "`use_entity: false` 입니다. Drive 의 `main_ppmi_resume.py` 도 필요 없습니다 —\n",
++    "지금 브랜치의 `src/main.py` 가 resume 을 갖고 있습니다.\n",
++    "\n",
++    "3번 신뢰구간을 원하시면 `~/Downloads/shrunk_ppmi-none.tar.gz` (14 MB) 를\n",
++    "`/workspace` 에 끌어다 놓으세요. 없으면 그 하나만 건너뜁니다.\n",
++    "\n",
++    "**Pod 은 Stop 만 쓰세요.** 끝나면 마지막 셀에서 결과를 꼭 받으세요 —\n",
++    "영구 볼륨이 없습니다.\n"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "metadata": {},
++   "source": [
++    "## 1. 설정\n"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "metadata": {},
++   "source": [
++    "import os, sys, json, time, hashlib, shutil, tarfile\n",
++    "import subprocess, pathlib, datetime\n",
++    "\n",
++    "REPO   = '/workspace/glory-pmi'\n",
++    "STORE  = '/workspace/glory-pmi-store'\n",
++    "DATA   = f'{STORE}/data/AdressaSmall-val50k'\n",
++    "RUNS   = pathlib.Path(STORE, 'runs')\n",
++    "BRANCH = 'feat/pmi-edge-weighted-aggregation'\n",
++    "FULL_LOG = '/workspace/glory.log'\n",
++    "\n",
++    "SEED, LAMBDA, EPOCHS, VAL_SKIP_EPOCHS, VAL_STEPS = 3407, 5, 2, 1, 5000\n",
++    "\n",
++    "# (model, neighbor_method, edge_weight) — 이 순서로 돕니다.\n",
++    "# 중간에 Pod 이 죽어도 중요한 것부터 남도록 기준선과 핵심 주장을 앞에 둡니다.\n",
++    "TODO = [('GLORY', 'count', 'none'),          # 기준선 — 세 비교 전부가 이걸 씁니다\n",
++    "        ('GLORY', 'count', 'shrunk_ppmi'),   # 핵심 주장\n",
++    "        ('NRMS', 'count', 'none')]           # 선행 모델 베이스라인\n",
++    "\n",
++    "# 12월 2일에 받아 둔 arm. 학습하지 않고 예측 파일만 되올립니다.\n",
++    "RESTORED = ('GLORY', 'shrunk_ppmi', 'none')\n",
++    "RESTORE_DIR = pathlib.Path('/workspace/restore')\n",
++    "RESTORE_TAR = pathlib.Path('/workspace/shrunk_ppmi-none.tar.gz')\n",
++    "\n",
++    "ENV = dict(os.environ, PROJECT_ROOT=REPO, WANDB_MODE='disabled',\n",
++    "           PYTHONUNBUFFERED='1', CUDA_VISIBLE_DEVICES='0')\n",
++    "\n",
++    "# 12월 2일 run 의 manifest.json 에서 읽은 Adressa 데이터 지문.\n",
++    "# 이것과 같아야 NRMS 숫자를 12월 표에 넣을 수 있습니다.\n",
++    "EMPTY = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'\n",
++    "EXPECTED_SHA256 = {\n",
++    "    'train/news.tsv':\n",
++    "        'adbba5ff2aabbe39a9c2bdfa0851c09c69651f0a311891693fb4762d1f1664bd',\n",
++    "    'train/behaviors.tsv':\n",
++    "        '6e40e2c31d935cd5f9451732fa709e22dc0d3becdad49ef15ebc2741f5de7279',\n",
++    "    'train/entity_embedding.vec': EMPTY,\n",
++    "    'val/news.tsv':\n",
++    "        '3fd3a0aeac8a4d7b179c56c1347f4a32a3d0e39a7e0d8c46b0886ba488bb578e',\n",
++    "    'val/behaviors.tsv':\n",
++    "        '88dbbe79e0a71f89fa5da606660ebe53a8a1bb886eb645cca8bd3db7f92019e3',\n",
++    "    'val/entity_embedding.vec': EMPTY,\n",
++    "    'test/news.tsv':\n",
++    "        '0b55d02c4f147a434e21dedef30b92e7063555eeadc675bb1f25949b67561b6e',\n",
++    "    'test/behaviors.tsv':\n",
++    "        '070dab41fcbde1512696741095c952babc81434b197b69d9470bd56c0b555c82',\n",
++    "    'test/entity_embedding.vec': EMPTY,\n",
++    "}\n",
++    "\n",
++    "# 12월 1~2일 Adressa 실측 (GLORY). 마지막 표를 완성하는 데만 씁니다.\n",
++    "RECORDED = {\n",
++    "    ('GLORY', 'count', 'none'): {\n",
++    "        'auc': 0.879528, 'mrr': 0.6932076463667052,\n",
++    "        'ndcg5': 0.7072562979160645, 'ndcg10': 0.7414021185996486,\n",
++    "        'head_ratio10': 0.197058},\n",
++    "    ('GLORY', 'count', 'ppmi'): {\n",
++    "        'auc': 0.880755, 'mrr': 0.6826973437261913,\n",
++    "        'ndcg5': 0.6980356581809037, 'ndcg10': 0.7359209017264201,\n",
++    "        'head_ratio10': 0.195626},\n",
++    "    ('GLORY', 'ppmi', 'none'): {\n",
++    "        'auc': 0.866669, 'mrr': 0.669997244129022,\n",
++    "        'ndcg5': 0.6793774638106427, 'ndcg10': 0.7192683832064982,\n",
++    "        'head_ratio10': 0.204586},\n",
++    "    ('GLORY', 'count', 'shrunk_ppmi'): {\n",
++    "        'auc': 0.894943, 'mrr': 0.6961382199008422,\n",
++    "        'ndcg5': 0.7199710756960395, 'ndcg10': 0.7500192510551076,\n",
++    "        'head_ratio10': 0.195952},\n",
++    "    ('GLORY', 'shrunk_ppmi', 'none'): {\n",
++    "        'auc': 0.863424, 'mrr': 0.6823992127354929,\n",
++    "        'ndcg5': 0.6899284137497765, 'ndcg10': 0.7267252988772267,\n",
++    "        'head_ratio10': 0.195644},\n",
++    "}\n",
++    "\n",
++    "ALL_ARMS = list(RECORDED) + [('NRMS', 'count', 'none')]\n",
++    "\n",
++    "\n",
++    "def run_dir(model, method, weight):\n",
++    "    \"\"\"scripts/run_runpod.sh 의 run_dir_for 와 바이트 단위로 같아야 합니다.\"\"\"\n",
++    "    stem = 'adressa-1week' if model == 'GLORY' else f'adressa-1week-{model}'\n",
++    "    name = f'{stem}-{method}-lambda{LAMBDA}-seed{SEED}-val50k-e{EPOCHS}'\n",
++    "    return RUNS / (name if weight == 'none' else f'{name}-w{weight}')\n",
++    "\n",
++    "\n",
++    "def progress(model, method, weight):\n",
++    "    \"\"\"(step, max_steps, finished) 또는 체크포인트가 없으면 None.\"\"\"\n",
++    "    last = run_dir(model, method, weight) / 'last.pt'\n",
++    "    if not last.is_file():\n",
++    "        return None\n",
++    "    import torch\n",
++    "    state = torch.load(last, map_location='cpu', weights_only=False)\n",
++    "    return (state['progress']['step'],\n",
++    "            state['signature']['max_steps'],\n",
++    "            state['progress']['finished'])\n",
++    "\n",
++    "\n",
++    "OURS = ('run_runpod.sh', 'run_experiment.py', 'src/main.py')\n",
++    "\n",
++    "\n",
++    "def training_now():\n",
++    "    \"\"\"돌고 있는 우리 프로세스들. pgrep 의 -a 는 Linux 전용이라 ps 로 읽습니다.\"\"\"\n",
++    "    listing = subprocess.run(['ps', '-eo', 'pid=,args='],\n",
++    "                             capture_output=True, text=True).stdout\n",
++    "    mine = {str(os.getpid()), str(os.getppid())}\n",
++    "    hits = []\n",
++    "    for line in listing.splitlines():\n",
++    "        pid, _, args = line.strip().partition(' ')\n",
++    "        if pid in mine or not any(needle in args for needle in OURS):\n",
++    "            continue\n",
++    "        hits.append(f'{pid} {args}')\n",
++    "    return hits\n",
++    "\n",
++    "\n",
++    "def tail(path, lines=20):\n",
++    "    path = pathlib.Path(path)\n",
++    "    if not path.is_file():\n",
++    "        return f'({path} 없음)'\n",
++    "    age = (time.time() - path.stat().st_mtime) / 60\n",
++    "    text = path.read_text(errors='replace').replace('\\r', '\\n')\n",
++    "    body = '\\n'.join([s for s in text.splitlines() if s.strip()][-lines:])\n",
++    "    return f'--- {path.name} (마지막 기록 {age:.1f}분 전) ---\\n{body}'\n",
++    "\n",
++    "\n",
++    "def sh(command, cwd=REPO):\n",
++    "    done = subprocess.run(['bash', '-lc', command], cwd=cwd,\n",
++    "                          capture_output=True, text=True)\n",
++    "    print((done.stdout + done.stderr).strip() or '(출력 없음)')\n",
++    "    return done.returncode\n",
++    "\n",
++    "\n",
++    "def sha256(path, chunk=1 << 20):\n",
++    "    h = hashlib.sha256()\n",
++    "    with open(path, 'rb') as fh:\n",
++    "        for block in iter(lambda: fh.read(chunk), b''):\n",
++    "            h.update(block)\n",
++    "    return h.hexdigest()\n",
++    "\n",
++    "\n",
++    "print('repo :', pathlib.Path(REPO).is_dir())\n",
++    "print('data :', pathlib.Path(DATA).is_dir())\n",
++    "print('되올릴 tar :', RESTORE_TAR.is_file())\n",
++    "print('돌고 있는 프로세스:', training_now() or '없음')\n",
++    "print('\\n돌릴 arm:')\n",
++    "for model, method, weight in TODO:\n",
++    "    print(f'  {model:<6}{method}:{weight:<14}{run_dir(model, method, weight).name}')\n"
++   ],
++   "outputs": [],
++   "execution_count": null
++  },
++  {
++   "cell_type": "markdown",
++   "metadata": {},
++   "source": [
++    "## 2. 코드 받기\n",
++    "\n",
++    "로컬 변경은 버립니다. 실험 산출물은 `glory-pmi-store` 에 따로 있습니다.\n"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "metadata": {},
++   "source": [
++    "if not pathlib.Path(REPO, '.git').is_dir():\n",
++    "    sh(f'git clone -b {BRANCH} --single-branch '\n",
++    "       f'https://github.com/SEOWOOHYUN/glory-pmi.git {REPO}', cwd='/workspace')\n",
++    "else:\n",
++    "    sh(f'git fetch origin {BRANCH} && git checkout {BRANCH} '\n",
++    "       f'&& git reset --hard origin/{BRANCH} && git clean -fd')\n",
++    "sh('git log --oneline -1')\n",
++    "\n",
++    "# NRMS 가 저장소에 있는지. 없으면 브랜치가 옛 커밋입니다.\n",
++    "for need in ('src/models/NRMS.py', 'configs/model/NRMS.yaml'):\n",
++    "    ok = pathlib.Path(REPO, need).is_file()\n",
++    "    print(f'{\"있음\" if ok else \"없음\":<6}{need}')\n",
++    "    assert ok, f'{need} 가 없습니다. 브랜치를 최신으로 맞추세요.'\n"
++   ],
++   "outputs": [],
++   "execution_count": null
++  },
++  {
++   "cell_type": "markdown",
++   "metadata": {},
++   "source": [
++    "## 3. 환경 점검\n",
++    "\n",
++    "패키지가 빠져 있으면 **여기서** 걸립니다. Adressa 는 GloVe 가 필요 없습니다.\n"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "metadata": {},
++   "source": [
++    "sh('pip install -q torch-geometric==2.6.1 nltk==3.9.1 omegaconf==2.3.0 '\n",
++    "   'hydra-core==1.3.2 wandb==0.19.11 pyrootutils==1.0.4 '\n",
++    "   'scikit-learn==1.6.1 pandas==2.2.3 tqdm==4.67.1')\n",
++    "\n",
++    "import importlib.util\n",
++    "missing = [m for m in ('hydra', 'nltk', 'numpy', 'omegaconf', 'pandas',\n",
++    "                       'pyrootutils', 'sklearn', 'torch', 'torch_geometric',\n",
++    "                       'tqdm', 'wandb')\n",
++    "           if importlib.util.find_spec(m) is None]\n",
++    "assert not missing, f'빠진 패키지: {missing}'\n",
++    "\n",
++    "import torch\n",
++    "print('torch', torch.__version__, '| cuda', torch.version.cuda,\n",
++    "      '| available', torch.cuda.is_available())\n",
++    "assert torch.cuda.is_available(), 'CUDA 를 쓸 수 없습니다. Pod 템플릿을 확인하세요.'\n",
++    "print('gpu  ', torch.cuda.get_device_name(0))\n"
++   ],
++   "outputs": [],
++   "execution_count": null
++  },
++  {
++   "cell_type": "markdown",
++   "metadata": {},
++   "source": [
++    "## 4. NRMS 가 실제로 불러지는지\n",
++    "\n",
++    "학습 두 시간 뒤에 `ModuleNotFoundError` 를 보는 일이 없도록, 하이드라 설정을\n",
++    "조립해서 모델을 CPU 에 한 번 만들어 봅니다. 몇 초 걸립니다.\n"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "metadata": {},
++   "source": [
++    "probe = r\"\"\"\n",
++    "import os, sys\n",
++    "from pathlib import Path\n",
++    "root = Path(os.environ['PROJECT_ROOT'])\n",
++    "sys.path.insert(0, str(root / 'src'))\n",
++    "import importlib\n",
++    "from hydra import initialize_config_dir, compose\n",
++    "with initialize_config_dir(config_dir=str(root / 'configs'), version_base='1.2'):\n",
++    "    cfg = compose(config_name='adressa',\n",
++    "                  overrides=['model=NRMS', 'model.k_hops=0',\n",
++    "                             'model.use_entity=false'])\n",
++    "print('model_name   :', cfg.model.model_name)\n",
++    "print('use_graph    :', cfg.model.use_graph)\n",
++    "print('k_hops       :', cfg.model.k_hops)\n",
++    "print('use_entity   :', cfg.model.use_entity)\n",
++    "print('dataset_lang :', cfg.dataset.dataset_lang)\n",
++    "cls = getattr(importlib.import_module('models.NRMS'), 'NRMS')\n",
++    "model = cls(cfg, glove_emb=1000, entity_emb=None)\n",
++    "n = sum(p.numel() for p in model.parameters())\n",
++    "print('NRMS 파라미터 :', f'{n:,}')\n",
++    "print('local_news_encoder 있음 :', hasattr(model, 'local_news_encoder'))\n",
++    "\"\"\"\n",
++    "rc = subprocess.run([sys.executable, '-c', probe], cwd=REPO,\n",
++    "                    env=ENV, capture_output=True, text=True)\n",
++    "print((rc.stdout + rc.stderr).strip())\n",
++    "assert rc.returncode == 0, 'NRMS 를 만들 수 없습니다. 위 오류를 보세요.'\n"
++   ],
++   "outputs": [],
++   "execution_count": null
++  },
++  {
++   "cell_type": "markdown",
++   "metadata": {},
++   "source": [
++    "## 5. 데이터 준비\n",
++    "\n",
++    "없으면 다운로드 1.4 GB + 전처리입니다. 12월 2일에는 3분 걸렸습니다.\n",
++    "이 셀은 즉시 반환하고 준비는 뒤에서 돕니다.\n"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "metadata": {},
++   "source": [
++    "if pathlib.Path(DATA).is_dir():\n",
++    "    print('이미 준비됨:', DATA)\n",
++    "elif training_now():\n",
++    "    print('이미 뭔가 돌고 있습니다:', training_now()[0][:120])\n",
++    "else:\n",
++    "    print('준비를 시작합니다:', '/workspace/prepare.log')\n",
++    "    with open('/workspace/prepare.log', 'ab') as out:\n",
++    "        subprocess.Popen(['bash', 'scripts/run_runpod.sh'], cwd=REPO,\n",
++    "                         env=dict(ENV, ARMS='', SKIP_INSTALL='1'),\n",
++    "                         stdout=out, stderr=subprocess.STDOUT,\n",
++    "                         start_new_session=True)\n"
++   ],
++   "outputs": [],
++   "execution_count": null
++  },
++  {
++   "cell_type": "code",
++   "metadata": {},
++   "source": [
++    "for split in ('train', 'val', 'test'):\n",
++    "    p = pathlib.Path(DATA, split, 'behaviors.tsv')\n",
++    "    if p.is_file():\n",
++    "        print(f'{split:<6}{sum(1 for _ in p.open()):>9,} 줄'\n",
++    "              f'   {p.stat().st_size / 1024**2:>7.1f} MB')\n",
++    "    else:\n",
++    "        print(f'{split:<6}  아직 없음')\n",
++    "print()\n",
++    "print(tail('/workspace/prepare.log', 8))\n"
++   ],
++   "outputs": [],
++   "execution_count": null
++  },
++  {
++   "cell_type": "markdown",
++   "metadata": {},
++   "source": [
++    "## 6. 데이터 지문 검사\n",
++    "\n",
++    "12월 2일과 같은 전처리인지 봅니다. 다르면 NRMS 숫자를 12월 표에 넣을 수\n",
++    "없습니다 — GLORY arm 들이 본 검증 집합과 달라지기 때문입니다.\n",
++    "\n",
++    "이번에 `count:none` 도 같이 돌리시면 두 arm 은 어차피 같은 데이터를 쓰므로\n",
++    "둘 사이 비교는 지문과 무관하게 성립합니다. 12월 숫자와 나란히 놓을 때만\n",
++    "문제가 됩니다.\n"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "metadata": {},
++   "source": [
++    "FINGERPRINT_OK = False\n",
++    "if not pathlib.Path(DATA).is_dir():\n",
++    "    print(f'{DATA} 가 아직 없습니다. 5번 셀이 끝나야 합니다.')\n",
++    "else:\n",
++    "    ok = True\n",
++    "    for rel, want in sorted(EXPECTED_SHA256.items()):\n",
++    "        p = pathlib.Path(DATA, rel)\n",
++    "        got = sha256(p) if p.is_file() else None\n",
++    "        same = got == want\n",
++    "        ok &= same\n",
++    "        print(f'{\"일치\" if same else \"불일치\":<6}{rel:<30}'\n",
++    "              f'{(got or \"없음\")[:12]}')\n",
++    "    FINGERPRINT_OK = ok\n",
++    "    print()\n",
++    "    print('12월 2일과 동일합니다.' if ok else\n",
++    "          '12월과 다릅니다 — 12월 표와 나란히 놓지 마세요.')\n"
++   ],
++   "outputs": [],
++   "execution_count": null
++  },
++  {
++   "cell_type": "markdown",
++   "metadata": {},
++   "source": [
++    "## 7. 12월 2일 예측 되올리기 (선택)\n",
++    "\n",
++    "`~/Downloads/shrunk_ppmi-none.tar.gz` (14 MB) 를 `/workspace` 에 끌어다\n",
++    "놓으셨으면 여기서 풉니다. 3번 신뢰구간(`shrunk_ppmi:none`)이 나옵니다.\n",
++    "\n",
++    "**러너가 관리하는 run 디렉터리에는 넣지 않습니다** — 체크포인트 없이 예측만\n",
++    "있는 디렉터리를 보면 러너가 지웁니다. `/workspace/restore` 에 둡니다.\n"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "metadata": {},
++   "source": [
++    "if not RESTORE_TAR.is_file():\n",
++    "    print(f'{RESTORE_TAR} 가 없습니다 — 3번 신뢰구간만 건너뜁니다.')\n",
++    "    print('원하시면 왼쪽 파일 탐색기에서 /workspace 에 끌어다 놓으세요.')\n",
++    "else:\n",
++    "    RESTORE_DIR.mkdir(parents=True, exist_ok=True)\n",
++    "    with tarfile.open(RESTORE_TAR) as tar:\n",
++    "        bad = [n for n in tar.getnames()\n",
++    "               if n.startswith('/') or '..' in pathlib.PurePosixPath(n).parts]\n",
++    "        if bad:\n",
++    "            raise RuntimeError(f'tar 안에 수상한 경로: {bad[:3]}')\n",
++    "        tar.extractall(RESTORE_DIR)\n",
++    "    for q in sorted(RESTORE_DIR.rglob('*')):\n",
++    "        if q.is_file():\n",
++    "            print(f'  {q.stat().st_size / 1024**2:>8.1f} MB  {q.name}')\n",
++    "    best = RESTORE_DIR / 'val-best.json'\n",
++    "    assert (RESTORE_DIR / 'val-best.jsonl').is_file(), 'val-best.jsonl 이 없습니다'\n",
++    "    if best.is_file():\n",
++    "        auc = json.loads(best.read_text())['auc']\n",
++    "        print(f\"\\nauc {auc} — {'일치' if abs(auc - 0.863424) < 1e-9 else '기대값 0.863424 와 다릅니다!'}\")\n"
++   ],
++   "outputs": [],
++   "execution_count": null
++  },
++  {
++   "cell_type": "markdown",
++   "metadata": {},
++   "source": [
++    "## 8. 세 arm 돌리기\n",
++    "\n",
++    "`count:none` → `count:shrunk_ppmi` → `NRMS` 순서로 돕니다.\n",
++    "한 GPU 에 여러 개가 붙지 않도록 **순차로** 띄웁니다.\n",
++    "\n",
++    "이 셀은 즉시 반환합니다. 학습은 떼어내므로 **커널이 죽어도 살아남습니다.**\n",
++    "이미 끝난 arm 은 러너가 건너뜁니다. 체크포인트가 있으면 이어서 합니다.\n"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "metadata": {},
++   "source": [
++    "busy = training_now()\n",
++    "ready = pathlib.Path(DATA, 'train/behaviors.tsv').is_file()\n",
++    "\n",
++    "# 체크포인트 없이 예측만 있는 자리는 러너가 지웁니다.\n",
++    "doomed = [f'{m}/{a}:{w}' for m, a, w in TODO\n",
++    "          if (run_dir(m, a, w) / 'val-best.jsonl').is_file()\n",
++    "          and not (run_dir(m, a, w) / 'last.pt').is_file()]\n",
++    "\n",
++    "if busy:\n",
++    "    print('이미 돌고 있습니다. 끝날 때까지 두세요:')\n",
++    "    print(' ', busy[0][:140])\n",
++    "elif doomed:\n",
++    "    raise RuntimeError(f'{doomed} 은 예측만 있고 체크포인트가 없습니다. '\n",
++    "                       '러너가 그 디렉터리를 지웁니다.')\n",
++    "elif not ready:\n",
++    "    print(f'{DATA}/train/behaviors.tsv 가 없습니다. 5번 셀을 먼저 끝내세요.')\n",
++    "else:\n",
++    "    for model, method, weight in TODO:\n",
++    "        out = run_dir(model, method, weight)\n",
++    "        if out.is_dir() and not (out / 'last.pt').is_file():\n",
++    "            print('체크포인트 없는 시작 자리를 버립니다:', out.name)\n",
++    "            shutil.rmtree(out)\n",
++    "\n",
++    "    # 한 줄로 이어 붙여 순차 실행합니다. && 가 아니라 ; 인 이유는, 앞 arm 이\n",
++    "    # 실패해도 뒤 arm 은 시도해 볼 값이 있기 때문입니다.\n",
++    "    steps = '; '.join(\n",
++    "        f\"MODEL={model} ARMS='{method}:{weight}' SKIP_INSTALL=1 \"\n",
++    "        f'bash scripts/run_runpod.sh' for model, method, weight in TODO)\n",
++    "    with open(FULL_LOG, 'ab') as stream:\n",
++    "        stream.write(f'\\n===== {datetime.datetime.now():%Y-%m-%d %H:%M} '\n",
++    "                     f'NRMS 베이스라인 =====\\n'.encode())\n",
++    "        subprocess.Popen(['bash', '-lc', steps], cwd=REPO, env=ENV,\n",
++    "                         stdout=stream, stderr=subprocess.STDOUT,\n",
++    "                         start_new_session=True)\n",
++    "    for line in steps.split('; '):\n",
++    "        print(line)\n",
++    "    print('\\n시작했습니다. 진행은 9번 셀로 보세요.')\n",
++    "    print('로그:', FULL_LOG)\n"
++   ],
++   "outputs": [],
++   "execution_count": null
++  },
++  {
++   "cell_type": "markdown",
++   "metadata": {},
++   "source": [
++    "## 9. 진행 확인\n",
++    "\n",
++    "**시작 1~2분 뒤 꼭 한 번 보세요.** tqdm 줄의 분모가 `/49702` 여야 12월과 같은\n",
++    "데이터입니다. 다른 숫자면 멈추고 알려주세요.\n"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "metadata": {},
++   "source": [
++    "busy = training_now()\n",
++    "print('돌고 있는 프로세스:', '있음' if busy else '없음')\n",
++    "for line in busy:\n",
++    "    print(' ', line[:140])\n",
++    "print()\n",
++    "\n",
++    "print(f'{\"arm\":<30}{\"진행\":>16}{\"\":>8}  상태')\n",
++    "for model, method, weight in TODO:\n",
++    "    state = progress(model, method, weight)\n",
++    "    label = f'{model} {method}:{weight}'\n",
++    "    if state is None:\n",
++    "        print(f'{label:<30}{\"-\":>16}{\"\":>8}  아직 체크포인트 없음')\n",
++    "    else:\n",
++    "        step, total, done = state\n",
++    "        print(f'{label:<30}{f\"{step}/{total}\":>16}'\n",
++    "              f'{f\"{100 * step / total:5.1f}%\":>8}'\n",
++    "              f'  {\"완료\" if done else \"진행 중\"}')\n",
++    "\n",
++    "candidates = [pathlib.Path(FULL_LOG), pathlib.Path('/workspace/prepare.log')]\n",
++    "alive = [p for p in candidates if p.is_file()]\n",
++    "print()\n",
++    "print(tail(max(alive, key=lambda p: p.stat().st_mtime)) if alive else '(로그 없음)')\n"
++   ],
++   "outputs": [],
++   "execution_count": null
++  },
++  {
++   "cell_type": "code",
++   "metadata": {},
++   "source": [
++    "log = pathlib.Path(FULL_LOG)\n",
++    "if log.is_file():\n",
++    "    for line in log.read_text(errors='replace').splitlines():\n",
++    "        if line.startswith(('=== ', '=====')):\n",
++    "            print(line)\n",
++    "else:\n",
++    "    print(f'{FULL_LOG} 없음')\n"
++   ],
++   "outputs": [],
++   "execution_count": null
++  },
++  {
++   "cell_type": "markdown",
++   "metadata": {},
++   "source": [
++    "## 10. 결과와 신뢰구간\n",
++    "\n",
++    "세 비교를 돌립니다. 기준선은 전부 이번에 새로 돌린 `GLORY count:none` 입니다.\n",
++    "\n",
++    "1·2번은 두 arm 모두 이번에 같은 데이터로 돌았으므로 그 자체로 성립합니다.\n",
++    "3번은 **6번 셀의 지문이 일치할 때만** 유효합니다 — 되올린 예측은 12월 2일\n",
++    "데이터로 만들어진 것이라서, 전처리가 달라졌으면 짝이 어긋납니다.\n"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "metadata": {},
++   "source": [
++    "def measured(model, method, weight):\n",
++    "    p = run_dir(model, method, weight) / 'val-best.json'\n",
++    "    return json.loads(p.read_text()) if p.is_file() else None\n",
++    "\n",
++    "\n",
++    "base_jsonl = run_dir('GLORY', 'count', 'none') / 'val-best.jsonl'\n",
++    "\n",
++    "\n",
++    "def paired_path(label):\n",
++    "    return RUNS / f'adressa-paired-{label}-e{EPOCHS}-seed{SEED}.json'\n",
++    "\n",
++    "\n",
++    "JOBS = [('count-wshrunk_ppmi', ('GLORY', 'count', 'shrunk_ppmi'),\n",
++    "         run_dir('GLORY', 'count', 'shrunk_ppmi') / 'val-best.jsonl'),\n",
++    "        ('NRMS-vs-count', ('NRMS', 'count', 'none'),\n",
++    "         run_dir('NRMS', 'count', 'none') / 'val-best.jsonl'),\n",
++    "        ('shrunk_ppmi-wnone', RESTORED, RESTORE_DIR / 'val-best.jsonl')]\n",
++    "\n",
++    "unfinished = [f'{m} {a}:{w}' for m, a, w in TODO\n",
++    "              if not (progress(m, a, w) or (0, 0, False))[2]]\n",
++    "if unfinished:\n",
++    "    print('아직 끝나지 않은 arm:', unfinished)\n",
++    "elif not base_jsonl.is_file():\n",
++    "    print('기준선 예측이 없습니다:', base_jsonl)\n",
++    "else:\n",
++    "    for label, arm, treat in JOBS:\n",
++    "        out = paired_path(label)\n",
++    "        restored = treat == RESTORE_DIR / 'val-best.jsonl'\n",
++    "        if out.is_file():\n",
++    "            print(f'{label} — 이미 있음')\n",
++    "        elif not treat.is_file():\n",
++    "            print(f'{label} — 예측 없음, 건너뜁니다 ({treat})')\n",
++    "        elif restored and not FINGERPRINT_OK:\n",
++    "            print(f'{label} — 지문이 다르므로 건너뜁니다 (6번 셀 참고)')\n",
++    "        else:\n",
++    "            print(f'{label} — 짝 부트스트랩 실행 중 (약 1분)...')\n",
++    "            sh(f'python scripts/compare_runs.py --baseline \"{base_jsonl}\" '\n",
++    "               f'--treatment \"{treat}\" --output \"{out}\"')\n",
++    "\n",
++    "    for label, arm, _ in JOBS:\n",
++    "        out = paired_path(label)\n",
++    "        if not out.is_file():\n",
++    "            continue\n",
++    "        model, method, weight = arm\n",
++    "        print('\\n' + '=' * 72)\n",
++    "        print(f'{model} {method}:{weight}  vs  GLORY count:none')\n",
++    "        print(f'{\"metric\":<24}{\"delta\":>12}{\"95% CI\":>30}  유의')\n",
++    "        for row in json.loads(out.read_text()):\n",
++    "            lo, hi = row['ci_low'], row['ci_high']\n",
++    "            print(f'{row[\"metric\"]:<24}{row[\"delta\"]:>+12.5f}'\n",
++    "                  f'{f\"[{lo:+.5f}, {hi:+.5f}]\":>30}'\n",
++    "                  f'  {\"예\" if lo * hi > 0 else \"아니오\"}')\n"
++   ],
++   "outputs": [],
++   "execution_count": null
++  },
++  {
++   "cell_type": "code",
++   "metadata": {},
++   "source": [
++    "KEYS = ['auc', 'mrr', 'ndcg5', 'ndcg10', 'head_ratio10']\n",
++    "W = {k: max(14, len(k) + 2) for k in KEYS}\n",
++    "\n",
++    "base = measured('GLORY', 'count', 'none') or RECORDED[('GLORY', 'count', 'none')]\n",
++    "\n",
++    "print(f'{\"arm\":<30}' + ''.join(f'{k:>{W[k]}}' for k in KEYS))\n",
++    "print('-' * (30 + sum(W.values())))\n",
++    "print(f'{\"GLORY count:none (기준)\":<30}'\n",
++    "      + ''.join(f'{base[k]:>{W[k]}.6f}' for k in KEYS))\n",
++    "for model, method, weight in ALL_ARMS:\n",
++    "    if (model, method, weight) == ('GLORY', 'count', 'none'):\n",
++    "        continue\n",
++    "    row = measured(model, method, weight) or RECORDED.get((model, method, weight))\n",
++    "    label = f'{model} {method}:{weight}'\n",
++    "    if row is None:\n",
++    "        print(f'{label:<30}' + ''.join(f'{\"-\":>{W[k]}}' for k in KEYS))\n",
++    "    else:\n",
++    "        print(f'{label:<30}'\n",
++    "              + ''.join(f'{row[k] - base[k]:>+{W[k]}.6f}' for k in KEYS))\n",
++    "\n",
++    "print('\\n재현 확인 (이번 run vs 12월 실측, 같은 seed·같은 데이터면 0)')\n",
++    "for model, method, weight in TODO:\n",
++    "    now = measured(model, method, weight)\n",
++    "    then = RECORDED.get((model, method, weight))\n",
++    "    if now and then:\n",
++    "        gap = max(abs(now[k] - then[k]) for k in KEYS)\n",
++    "        print(f'  {model} {method}:{weight:<16} 최대 차이 {gap:.2e}'\n",
++    "              f'  {\"— 재현됨\" if gap < 1e-6 else \"— 다릅니다, 원인을 봐야 합니다\"}')\n"
++   ],
++   "outputs": [],
++   "execution_count": null
++  },
++  {
++   "cell_type": "markdown",
++   "metadata": {},
++   "source": [
++    "## 11. 받아 가기 ← **끄기 전에 반드시**\n",
++    "\n",
++    "영구 볼륨이 없습니다. 받지 않고 Stop 하면 또 처음부터입니다.\n"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "metadata": {},
++   "source": [
++    "stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M')\n",
++    "bundle = pathlib.Path(f'/workspace/adressa-final-{stamp}.tar.gz')\n",
++    "\n",
++    "small, big = [], []\n",
++    "for model, method, weight in TODO:\n",
++    "    d = run_dir(model, method, weight)\n",
++    "    for name in ('val-best.json', 'val-latest.json', 'manifest.json',\n",
++    "                 'resume-manifest.json', 'popularity.json', 'config.yaml',\n",
++    "                 'best_step.txt', 'progress.txt'):\n",
++    "        if (d / name).is_file():\n",
++    "            small.append(d / name)\n",
++    "    if (d / 'val-best.jsonl').is_file():\n",
++    "        big.append(d / 'val-best.jsonl')\n",
++    "for label, _, _ in JOBS:\n",
++    "    q = paired_path(label)\n",
++    "    if q.is_file():\n",
++    "        small.append(q)\n",
++    "if pathlib.Path(FULL_LOG).is_file():\n",
++    "    small.append(pathlib.Path(FULL_LOG))\n",
++    "\n",
++    "with tarfile.open(bundle, 'w:gz') as tar:\n",
++    "    for p in small:\n",
++    "        tar.add(p, arcname=str(p.relative_to('/workspace')))\n",
++    "print(f'작은 파일 {len(small)}개: {bundle}  '\n",
++    "      f'({bundle.stat().st_size / 1024:.0f} KB)')\n",
++    "\n",
++    "for p in big:\n",
++    "    out = pathlib.Path(f'/workspace/{p.parent.name}-jsonl.tar.gz')\n",
++    "    with tarfile.open(out, 'w:gz') as tar:\n",
++    "        tar.add(p, arcname='val-best.jsonl')\n",
++    "        for name in ('val-best.json', 'manifest.json'):\n",
++    "            if (p.parent / name).is_file():\n",
++    "                tar.add(p.parent / name, arcname=name)\n",
++    "    print(f'{out.stat().st_size / 1024**2:>7.1f} MB  {out}')\n",
++    "\n",
++    "print('\\n왼쪽 파일 탐색기에서 우클릭 → Download.')\n",
++    "print('이 파일들을 다 받으시면 Pod 을 Stop 하셔도 됩니다.')\n"
++   ],
++   "outputs": [],
++   "execution_count": null
++  }
++ ],
++ "metadata": {
++  "kernelspec": {
++   "display_name": "Python 3",
++   "language": "python",
++   "name": "python3"
++  },
++  "language_info": {
++   "name": "python",
++   "version": "3.11"
++  }
++ },
++ "nbformat": 4,
++ "nbformat_minor": 5
++}
+diff --git a/notebooks/RunPod_MINDsmall_NRMS.ipynb b/notebooks/RunPod_MINDsmall_NRMS.ipynb
+new file mode 100644
+index 0000000..537edd7
+--- /dev/null
++++ b/notebooks/RunPod_MINDsmall_NRMS.ipynb
+@@ -0,0 +1,777 @@
++{
++ "cells": [
++  {
++   "cell_type": "markdown",
++   "metadata": {},
++   "source": [
++    "# MIND-small NRMS 베이스라인 — RunPod\n",
++    "\n",
++    "Colab 노트북(`Untitled39.ipynb`)을 RunPod으로 옮긴 것입니다.\n",
++    "**코드와 환경은 그대로 둡니다**: 같은 커밋 `9f12fe2`, Drive의 같은 파일 세 개,\n",
++    "같은 하이드라 옵션, 같은 전처리 데이터(sha256으로 확인).\n",
++    "\n",
++    "일부러 바꾼 것은 하나입니다 — 본 학습을 **떼어내서** 돌립니다.\n",
++    "Colab 판은 `subprocess.run` 으로 기다렸기 때문에 런타임이 끊기면 같이 죽었습니다.\n",
++    "여기서는 `start_new_session=True` 로 띄우고 로그 파일로 보냅니다.\n",
++    "**커널이 죽어도 학습은 살아남습니다.**\n",
++    "\n",
++    "## 먼저 올리셔야 하는 파일\n",
++    "\n",
++    "Jupyter 왼쪽 파일 탐색기에서 `/workspace/uploads` 폴더를 만들고 거기에 넣으세요\n",
++    "(여러 개 한꺼번에 끌어다 놓을 수 있습니다).\n",
++    "\n",
++    "| 파일 | 어디서 | 왜 |\n",
++    "|---|---|---|\n",
++    "| `nrms_main_ppmi.py` | Drive `glory-pmi-results/nrms_files/` | 진입점. `9f12fe2` 에는 `src/utils/resume.py` 가 없어서 이 파일이 resume 을 담고 있습니다 |\n",
++    "| `NRMS.py` | 같은 폴더 | 모델. 저장소 어느 커밋에도 없습니다 |\n",
++    "| `NRMS.yaml` | 같은 폴더 | 모델 설정. 역시 없습니다 |\n",
++    "| `trial_manifest.json` | Drive `count_full_seed3407_resume_v1/` | 커밋·데이터 지문·하이드라 명령의 출처 |\n",
++    "| `trial_popularity.json` | 같은 폴더 | count 실험과 같은 head 집합 |\n",
++    "## MIND-small 데이터 — 둘 중 하나\n",
++    "\n",
++    "`scripts/data_download.sh` 의 URL 두 개는 죽었습니다. 확인했습니다:\n",
++    "\n",
++    "```\n",
++    "MINDsmall_train.zip → HTTP 409 Public access is not permitted on this storage account.\n",
++    "MINDsmall_dev.zip   → HTTP 409\n",
++    "```\n",
++    "\n",
++    "Microsoft 가 blob 공개 접근을 닫았습니다. 그래서 Colab 판이 Drive 의\n",
++    "`prepared_MINDsmall` 을 복원했던 겁니다 — 받을 수가 없으니까요.\n",
++    "\n",
++    "**(A) 원본 9개 파일 — 이쪽을 권합니다.** Drive 의 `prepared_MINDsmall` 안에\n",
++    "있습니다. 아래 구조로 올리세요. 합쳐 150 MB 안쪽입니다.\n",
++    "\n",
++    "```\n",
++    "/workspace/uploads/MINDsmall/train/{news.tsv, behaviors.tsv, entity_embedding.vec}\n",
++    "/workspace/uploads/MINDsmall/val/{같은 세 개}\n",
++    "/workspace/uploads/MINDsmall/test/{같은 세 개}\n",
++    "```\n",
++    "\n",
++    "`.pkl`·`.npy` 같은 전처리 산출물은 **올리지 마세요.** Pod 에서 다시 만듭니다.\n",
++    "\n",
++    "**(B) zip 두 개.** 어디서든 구하셨다면 `MINDsmall_train.zip` 과\n",
++    "`MINDsmall_dev.zip` 을 `uploads` 에 그냥 놓으세요.\n",
++    "\n",
++    "어느 쪽이든 4번 셀이 알아서 처리하고, **sha256 으로 count 실험과 같은\n",
++    "데이터인지 증명합니다.** 1번 셀이 지금 어느 경로인지 알려줍니다.\n",
++    "\n",
++    "GloVe(2 GB)는 Stanford 에서 받을 수 있으니 이 노트북이 처리합니다.\n",
++    "\n",
++    "**Pod 은 Stop 만 쓰세요.** 끝나면 마지막 셀에서 결과를 꼭 받으세요.\n"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "metadata": {},
++   "source": [
++    "## 1. 설정\n"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "metadata": {},
++   "source": [
++    "import os, sys, json, time, shutil, zipfile, tarfile, hashlib\n",
++    "import subprocess, pathlib, datetime\n",
++    "\n",
++    "PINNED  = '9f12fe2a25dc61540a26c29b0628f6135389983a'   # Colab 판과 같은 커밋\n",
++    "BRANCH  = 'feat/pmi-edge-weighted-aggregation'\n",
++    "\n",
++    "WORK    = pathlib.Path('/workspace')\n",
++    "UPLOADS = WORK / 'uploads'                 # 손으로 올리신 파일들\n",
++    "REPO    = WORK / 'glory-pmi-nrms'          # 9f12fe2 로 분리해 둔 작업용 체크아웃\n",
++    "STORE   = WORK / 'mind-nrms-store'\n",
++    "DATA    = REPO / 'data/MINDsmall'          # 상류 기본 위치. Colab 판과 같습니다\n",
++    "GLOVE   = REPO / 'data/glove/glove.840B.300d.txt'\n",
++    "RUNS    = STORE / 'runs'\n",
++    "FULL_LOG = WORK / 'nrms.log'\n",
++    "\n",
++    "PYTHON = sys.executable      # Colab 의 /usr/bin/python3 자리. 커널과 같은 환경\n",
++    "\n",
++    "SMOKE = RUNS / 'nrms_smoke_test'\n",
++    "FULL  = RUNS / 'nrms_full_seed3407_resume_v1'\n",
++    "\n",
++    "# Colab 판이 Drive 에서 가져온 파일들. (올린 이름, 저장소 폴더, 저장소 안 이름)\n",
++    "PLACE = [\n",
++    "    ('nrms_main_ppmi.py', 'src',           'main_ppmi_resume.py'),\n",
++    "    ('NRMS.py',           'src/models',    'NRMS.py'),\n",
++    "    ('NRMS.yaml',         'configs/model', 'NRMS.yaml'),\n",
++    "]\n",
++    "NEED = ([name for name, _, _ in PLACE]\n",
++    "        + ['trial_manifest.json', 'trial_popularity.json'])\n",
++    "\n",
++    "# 데이터는 두 경로 중 하나. 둘 다 UPLOADS 아래입니다.\n",
++    "RAW_TREE = UPLOADS / 'MINDsmall'          # prepared_MINDsmall 의 원본 9개 파일\n",
++    "TRAIN_ZIP = UPLOADS / 'MINDsmall_train.zip'\n",
++    "DEV_ZIP = UPLOADS / 'MINDsmall_dev.zip'\n",
++    "RAW_NAMES = ('news.tsv', 'behaviors.tsv', 'entity_embedding.vec')\n",
++    "\n",
++    "\n",
++    "def data_source():\n",
++    "    \"\"\"올려 주신 것으로 어느 경로를 쓸지 정합니다.\"\"\"\n",
++    "    raw = [f'{split}/{name}' for split in ('train', 'val', 'test')\n",
++    "           for name in RAW_NAMES if not (RAW_TREE / split / name).is_file()]\n",
++    "    if not raw:\n",
++    "        return 'tree', '원본 9개 파일'\n",
++    "    if TRAIN_ZIP.is_file() and DEV_ZIP.is_file():\n",
++    "        return 'zips', 'MINDsmall zip 2개 (폴더로 감싸여 있어도 됩니다)'\n",
++    "    return None, f'원본 트리에 없는 것 {len(raw)}개, zip 도 없음'\n",
++    "\n",
++    "GLOVE_URL = 'https://nlp.stanford.edu/data/glove.840B.300d.zip'\n",
++    "GLOVE_ZIP = STORE / 'downloads/glove.840B.300d.zip'\n",
++    "\n",
++    "# MIND-small dev 의 평가 impression 수. Colab 판이 단정했던 값 그대로입니다.\n",
++    "EXPECTED_IMPRESSIONS = 70938\n",
++    "\n",
++    "RUNS.mkdir(parents=True, exist_ok=True)\n",
++    "(STORE / 'downloads').mkdir(parents=True, exist_ok=True)\n",
++    "UPLOADS.mkdir(parents=True, exist_ok=True)\n",
++    "\n",
++    "OURS = ('main_ppmi_resume.py', 'src/main.py', 'run_experiment.py')\n",
++    "\n",
++    "\n",
++    "def training_now():\n",
++    "    \"\"\"돌고 있는 우리 프로세스들. 빈 리스트면 아무것도 안 돌고 있습니다.\n",
++    "\n",
++    "    pgrep 의 -a 는 Linux 전용이라 macOS 에서 조용히 엉뚱한 pid 를 돌려줍니다.\n",
++    "    ps 로 읽고 파이썬에서 거릅니다.\n",
++    "    \"\"\"\n",
++    "    listing = subprocess.run(['ps', '-eo', 'pid=,args='],\n",
++    "                             capture_output=True, text=True).stdout\n",
++    "    mine = {str(os.getpid()), str(os.getppid())}\n",
++    "    hits = []\n",
++    "    for line in listing.splitlines():\n",
++    "        pid, _, args = line.strip().partition(' ')\n",
++    "        if pid in mine or not any(needle in args for needle in OURS):\n",
++    "            continue\n",
++    "        hits.append(f'{pid} {args}')\n",
++    "    return hits\n",
++    "\n",
++    "\n",
++    "def tail(path, lines=20):\n",
++    "    path = pathlib.Path(path)\n",
++    "    if not path.is_file():\n",
++    "        return f'({path} 없음)'\n",
++    "    age = (time.time() - path.stat().st_mtime) / 60\n",
++    "    text = path.read_text(errors='replace').replace('\\r', '\\n')\n",
++    "    body = '\\n'.join([s for s in text.splitlines() if s.strip()][-lines:])\n",
++    "    return f'--- {path.name} (마지막 기록 {age:.1f}분 전) ---\\n{body}'\n",
++    "\n",
++    "\n",
++    "def sha256(path, chunk=1 << 20):\n",
++    "    h = hashlib.sha256()\n",
++    "    with open(path, 'rb') as fh:\n",
++    "        for block in iter(lambda: fh.read(chunk), b''):\n",
++    "            h.update(block)\n",
++    "    return h.hexdigest()\n",
++    "\n",
++    "\n",
++    "print('올리신 파일:')\n",
++    "missing = []\n",
++    "for name in NEED:\n",
++    "    p = UPLOADS / name\n",
++    "    if p.is_file():\n",
++    "        print(f'  {p.stat().st_size / 1024**2:>9.1f} MB  {name}')\n",
++    "    else:\n",
++    "        missing.append(name)\n",
++    "        print(f'  {\"없음\":>12}  {name}')\n",
++    "route, detail = data_source()\n",
++    "print(f'\\n데이터: {detail}', f'→ {route}' if route else '→ 아직 없음')\n",
++    "\n",
++    "if missing or not route:\n",
++    "    if missing:\n",
++    "        print(f'\\n{UPLOADS} 에 없는 파일: {missing}')\n",
++    "    if not route:\n",
++    "        print(f'\\n데이터를 올리셔야 합니다. 둘 중 하나입니다:')\n",
++    "        print(f'  (A) {RAW_TREE}/{{train,val,test}}/ 에 '\n",
++    "              f'{\", \".join(RAW_NAMES)}  ← Drive 의 prepared_MINDsmall 에서')\n",
++    "        print(f'  (B) {TRAIN_ZIP.name} 과 {DEV_ZIP.name}')\n",
++    "    print('\\n올리고 이 셀을 다시 실행하세요.')\n",
++    "else:\n",
++    "    print('\\n전부 있습니다. 2번 셀로 가세요.')\n"
++   ],
++   "outputs": [],
++   "execution_count": null
++  },
++  {
++   "cell_type": "markdown",
++   "metadata": {},
++   "source": [
++    "## 2. 실험 당시 코드 받기\n",
++    "\n",
++    "**`9f12fe2` 로 분리된 체크아웃을 따로 만듭니다.** 이 노트북은 브랜치 쪽 클론에\n",
++    "들어 있는데, 같은 디렉터리에서 `9f12fe2` 로 detach 하면 노트북 파일 자체가\n",
++    "작업 트리에서 사라집니다. 그래서 학습용 트리는 `/workspace/glory-pmi-nrms` 로\n",
++    "따로 둡니다.\n"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "metadata": {},
++   "source": [
++    "def sh(command, cwd=REPO):\n",
++    "    done = subprocess.run(['bash', '-lc', command], cwd=str(cwd),\n",
++    "                          capture_output=True, text=True)\n",
++    "    print((done.stdout + done.stderr).strip() or '(출력 없음)')\n",
++    "    return done.returncode\n",
++    "\n",
++    "\n",
++    "if not (REPO / '.git').is_dir():\n",
++    "    sh(f'git clone -q https://github.com/SEOWOOHYUN/glory-pmi.git {REPO}',\n",
++    "       cwd=WORK)\n",
++    "sh(f'git fetch -q origin {BRANCH} && git checkout -q --detach {PINNED}')\n",
++    "sh('git log --oneline -1 && git status --porcelain | head')\n",
++    "\n",
++    "head = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=str(REPO),\n",
++    "                      capture_output=True, text=True).stdout.strip()\n",
++    "assert head == PINNED, f'HEAD 가 {head} 입니다. {PINNED} 여야 합니다.'\n",
++    "print('\\n커밋 고정 확인:', head[:12])\n",
++    "\n",
++    "# 9f12fe2 에는 resume.py 가 없습니다 — 그래서 Drive 의 진입점이 필요합니다.\n",
++    "print('src/utils/resume.py 있나:', (REPO / 'src/utils/resume.py').is_file())\n"
++   ],
++   "outputs": [],
++   "execution_count": null
++  },
++  {
++   "cell_type": "markdown",
++   "metadata": {},
++   "source": [
++    "## 3. Drive 파일 제자리에 놓기\n",
++    "\n",
++    "Colab 판 2번 셀과 같은 일입니다. `trial_manifest.json` 의 커밋이 고정한 커밋과\n",
++    "같은지도 여기서 확인합니다 — 다르면 다른 조건의 실험과 섞이게 됩니다.\n"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "metadata": {},
++   "source": [
++    "trial = json.loads((UPLOADS / 'trial_manifest.json').read_text())\n",
++    "assert trial['git_commit'] == PINNED, \\\n",
++    "    f\"count 실험 커밋이 다릅니다: {trial['git_commit'][:12]} != {PINNED[:12]}\"\n",
++    "print('trial_manifest 커밋 일치:', trial['git_commit'][:12])\n",
++    "\n",
++    "for upload_name, dest, repo_name in PLACE:\n",
++    "    src = UPLOADS / upload_name\n",
++    "    assert src.is_file(), f'올리신 파일에 없음: {src}'\n",
++    "    target = REPO / dest / repo_name\n",
++    "    target.parent.mkdir(parents=True, exist_ok=True)\n",
++    "    shutil.copy2(src, target)\n",
++    "    print(f'복사: {upload_name} → {dest}/{repo_name}')\n",
++    "\n",
++    "# 고정한 커밋에 없는 파일만 들어가야 합니다. 다른 것이 덮였으면 알아야 합니다.\n",
++    "print()\n",
++    "sh('git status --porcelain')\n"
++   ],
++   "outputs": [],
++   "execution_count": null
++  },
++  {
++   "cell_type": "markdown",
++   "metadata": {},
++   "source": [
++    "## 4. 데이터 — count 실험과 같은지 증명\n",
++    "\n",
++    "`prepare_data.py mind-small` 은 zip 안의 `news.tsv`·`behaviors.tsv`·\n",
++    "`entity_embedding.vec` 를 그대로 꺼내고 `val/` 을 `test/` 로 복사하기만 합니다.\n",
++    "결정적이므로, zip 이 같으면 sha256 도 같습니다.\n",
++    "\n",
++    "**그 지문을 `trial_manifest.json` 의 `files_sha256` 과 대조합니다.** 같으면\n",
++    "Drive 의 `prepared_MINDsmall` 을 그대로 옮긴 것과 동등합니다. 다르면 멈춥니다 —\n",
++    "다른 데이터로 돌린 NRMS 는 count 실험과 비교할 수 없습니다.\n"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "metadata": {},
++   "source": [
++    "route, detail = data_source()\n",
++    "\n",
++    "if (DATA / 'train/behaviors.tsv').is_file():\n",
++    "    print('이미 준비됨:', DATA)\n",
++    "elif route == 'tree':\n",
++    "    # 올려 주신 원본을 그대로 놓습니다. prepare_mind 가 zip 에서 하는 일과\n",
++    "    # 같습니다 — 세 파일을 꺼내고 val 을 test 로 복사하는 것뿐입니다.\n",
++    "    print('올려 주신 원본 9개 파일을 제자리에 놓습니다.', flush=True)\n",
++    "    for split in ('train', 'val', 'test'):\n",
++    "        (DATA / split).mkdir(parents=True, exist_ok=True)\n",
++    "        for name in RAW_NAMES:\n",
++    "            shutil.copy2(RAW_TREE / split / name, DATA / split / name)\n",
++    "            print(f'  {split}/{name}')\n",
++    "elif route == 'zips':\n",
++    "    # basename 으로 찾습니다. 공식 zip 은 세 파일이 루트에 있지만 님이 가진\n",
++    "    # 것은 MINDsmall_train/news.tsv 처럼 폴더 안에 있어서, prepare_data.py 의\n",
++    "    # archive.getinfo('news.tsv') 가 KeyError 로 죽습니다. batch16_acc2\n",
++    "    # 노트북 5번 셀과 같은 방식입니다.\n",
++    "    from pathlib import PurePosixPath\n",
++    "\n",
++    "    for split, archive_path in (('train', TRAIN_ZIP), ('val', DEV_ZIP)):\n",
++    "        (DATA / split).mkdir(parents=True, exist_ok=True)\n",
++    "        with zipfile.ZipFile(archive_path) as archive:\n",
++    "            for name in RAW_NAMES:\n",
++    "                hits = [i for i in archive.infolist()\n",
++    "                        if not i.is_dir()\n",
++    "                        and PurePosixPath(i.filename).name == name\n",
++    "                        and '__MACOSX' not in PurePosixPath(i.filename).parts]\n",
++    "                assert len(hits) == 1,                     f'{archive_path.name}: {name} 가 {len(hits)}개입니다'\n",
++    "                dest = DATA / split / name\n",
++    "                part = dest.with_suffix(dest.suffix + '.part')\n",
++    "                with archive.open(hits[0]) as source, part.open('wb') as out:\n",
++    "                    shutil.copyfileobj(source, out, 1 << 22)\n",
++    "                part.replace(dest)\n",
++    "                print(f'  {split}/{name:<24}'\n",
++    "                      f'{dest.stat().st_size / 1024**2:>8.1f} MB')\n",
++    "\n",
++    "    # 상류 전처리가 test 메타데이터를 요구합니다. 독립 test 가 아닙니다.\n",
++    "    (DATA / 'test').mkdir(parents=True, exist_ok=True)\n",
++    "    for name in RAW_NAMES:\n",
++    "        shutil.copy2(DATA / 'val' / name, DATA / 'test' / name)\n",
++    "    print('  test/ ← val/ 복사 (독립 test 아님)')\n",
++    "else:\n",
++    "    raise RuntimeError(f'데이터가 없습니다: {detail}. 1번 셀을 보세요.')\n",
++    "\n",
++    "for split in ('train', 'val', 'test'):\n",
++    "    p = DATA / split / 'behaviors.tsv'\n",
++    "    print(f'{split:<6}{sum(1 for _ in p.open()):>9,} 줄'\n",
++    "          f'   {p.stat().st_size / 1024**2:>7.1f} MB')\n"
++   ],
++   "outputs": [],
++   "execution_count": null
++  },
++  {
++   "cell_type": "code",
++   "metadata": {},
++   "source": [
++    "want = trial['files_sha256']\n",
++    "got = {}\n",
++    "for split in ('train', 'val', 'test'):\n",
++    "    for name in ('news.tsv', 'behaviors.tsv', 'entity_embedding.vec'):\n",
++    "        got[f'{split}/{name}'] = sha256(DATA / split / name)\n",
++    "\n",
++    "print(f'{\"\":6}{\"파일\":<30}{\"지문\":<14}')\n",
++    "for key in sorted(set(want) | set(got)):\n",
++    "    same = want.get(key) == got.get(key)\n",
++    "    print(f'{\"일치\" if same else \"불일치\":<6}{key:<30}'\n",
++    "          f'{(got.get(key) or \"없음\")[:12]:<14}')\n",
++    "\n",
++    "DATA_OK = want == got\n",
++    "print()\n",
++    "if DATA_OK:\n",
++    "    print('count 실험과 완전히 같은 데이터입니다.')\n",
++    "    # Colab 판처럼 전처리 캐시 도장을 찍어 둡니다.\n",
++    "    (DATA / 'experiment-cache.json').write_text(json.dumps(got, indent=2) + '\\n')\n",
++    "else:\n",
++    "    raise RuntimeError(\n",
++    "        f'데이터가 count 실험과 다릅니다 (경로: {route}). 올려 주신 것이 '\n",
++    "        'prepared_MINDsmall 의 원본인지, 혹은 같은 zip 인지 확인하세요. '\n",
++    "        '이대로 돌리면 NRMS 를 count 와 비교할 수 없습니다.')\n"
++   ],
++   "outputs": [],
++   "execution_count": null
++  },
++  {
++   "cell_type": "markdown",
++   "metadata": {},
++   "source": [
++    "## 5. GloVe\n",
++    "\n",
++    "MIND 는 GloVe 가 필요합니다 (`check_environment.py` 가 요구합니다).\n",
++    "Adressa 는 필요 없어서 `run_runpod.sh` 에는 이 단계가 없습니다 —\n",
++    "테스트 이름이 `test_adressa_accepts_empty_entities_and_needs_no_glove` 입니다.\n",
++    "\n",
++    "zip 2.0 GB, 풀면 5.3 GB 입니다. 한 번만 받습니다.\n"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "metadata": {},
++   "source": [
++    "if GLOVE.is_file() and GLOVE.stat().st_size > 1 << 30:\n",
++    "    print('이미 있음:', GLOVE, f'({GLOVE.stat().st_size / 1024**3:.1f} GB)')\n",
++    "else:\n",
++    "    GLOVE.parent.mkdir(parents=True, exist_ok=True)\n",
++    "    if not GLOVE_ZIP.is_file() or GLOVE_ZIP.stat().st_size < 1 << 30:\n",
++    "        print('GloVe 받는 중 (2 GB, 이어받기 가능)...', flush=True)\n",
++    "        sh(f'curl -fL -C - --retry 5 --retry-delay 5 '\n",
++    "           f'\"{GLOVE_URL}\" -o \"{GLOVE_ZIP}\"', cwd=WORK)\n",
++    "    print(f'zip {GLOVE_ZIP.stat().st_size / 1024**3:.2f} GB')\n",
++    "    print('푸는 중...', flush=True)\n",
++    "    with zipfile.ZipFile(GLOVE_ZIP) as archive:\n",
++    "        member = archive.getinfo('glove.840B.300d.txt')   # 알려진 이름만\n",
++    "        with archive.open(member) as source, GLOVE.open('wb') as dest:\n",
++    "            shutil.copyfileobj(source, dest, 1 << 22)\n",
++    "    print('완료:', GLOVE, f'({GLOVE.stat().st_size / 1024**3:.1f} GB)')\n"
++   ],
++   "outputs": [],
++   "execution_count": null
++  },
++  {
++   "cell_type": "markdown",
++   "metadata": {},
++   "source": [
++    "## 6. 환경\n",
++    "\n",
++    "Colab 판과 같은 목록만 깔고, 나머지는 Pod 이미지의 것을 씁니다.\n"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "metadata": {},
++   "source": [
++    "for module, package in [('hydra', 'hydra-core'), ('pyrootutils', 'pyrootutils'),\n",
++    "                        ('torch_geometric', 'torch-geometric'), ('wandb', 'wandb')]:\n",
++    "    if subprocess.run([PYTHON, '-c', f'import {module}'],\n",
++    "                      capture_output=True).returncode:\n",
++    "        print('설치:', package, flush=True)\n",
++    "        subprocess.run([PYTHON, '-m', 'pip', 'install', '-q', package],\n",
++    "                       check=True)\n",
++    "\n",
++    "import importlib.util\n",
++    "gone = [m for m in ('hydra', 'nltk', 'numpy', 'omegaconf', 'pandas',\n",
++    "                    'pyrootutils', 'sklearn', 'torch', 'torch_geometric',\n",
++    "                    'tqdm', 'wandb')\n",
++    "        if importlib.util.find_spec(m) is None]\n",
++    "assert not gone, f'빠진 패키지: {gone}'\n",
++    "\n",
++    "import torch\n",
++    "print('torch', torch.__version__, '| cuda', torch.version.cuda,\n",
++    "      '| available', torch.cuda.is_available())\n",
++    "assert torch.cuda.is_available(), 'CUDA 를 쓸 수 없습니다. Pod 템플릿을 확인하세요.'\n",
++    "print('gpu  ', torch.cuda.get_device_name(0))\n"
++   ],
++   "outputs": [],
++   "execution_count": null
++  },
++  {
++   "cell_type": "markdown",
++   "metadata": {},
++   "source": [
++    "## 7. 실행 함수\n",
++    "\n",
++    "Colab 판 3번 셀을 그대로 옮겼습니다. 하이드라 옵션, 단정, 매니페스트 기록까지\n",
++    "같습니다. 바뀐 것은 두 가지입니다.\n",
++    "\n",
++    "- `python` 이 `sys.executable` (Colab 의 `/usr/bin/python3` 자리)\n",
++    "- `background=True` 면 떼어내서 띄우고 바로 돌아옵니다 — **커널이 죽어도\n",
++    "  살아남습니다.** 스모크 테스트는 기다려야 하므로 기본은 `False` 입니다.\n"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "metadata": {},
++   "source": [
++    "def nrms_command(out, max_steps):\n",
++    "    \"\"\"Colab 판과 같은 하이드라 명령. trial_manifest 의 명령에서 파생합니다.\"\"\"\n",
++    "    entry = REPO / 'src/main_ppmi_resume.py'\n",
++    "    args = trial['command']\n",
++    "    pos = args.index('--config-name')\n",
++    "    assert args[pos + 1] == 'small'\n",
++    "    opts = dict(x.split('=', 1) for x in args[pos + 2:])\n",
++    "    assert (opts['batch_size'], opts['accumulation_steps'], opts['seed']) \\\n",
++    "        == ('16', '2', '3407'), f'count 실험의 학습 조건이 다릅니다: {opts}'\n",
++    "    opts.update({\n",
++    "        'model': 'NRMS', 'model.use_entity': 'false', 'model.k_hops': '0',\n",
++    "        'neighbor_method': 'count',\n",
++    "        'dataset.dataset_dir': str(DATA), 'result_dir': str(out),\n",
++    "        'path.ckp_dir': str(out / 'checkpoints'), 'path.pred_dir': str(out),\n",
++    "        'max_steps': max_steps, 'checkpoint_path': 'null',\n",
++    "        'eval_only': 'false', 'reprocess': 'false', 'export_predictions': 'true',\n",
++    "    })\n",
++    "    return [PYTHON, '-u', str(entry), '--config-name', 'small',\n",
++    "            *[f'{k}={v}' for k, v in opts.items()]]\n",
++    "\n",
++    "\n",
++    "def run_nrms(out, max_steps, background=False):\n",
++    "    command = nrms_command(out, max_steps)\n",
++    "    env = dict(os.environ, PROJECT_ROOT=str(REPO), CUDA_VISIBLE_DEVICES='0',\n",
++    "               WANDB_MODE='disabled', TQDM_DISABLE='1', PYTHONUNBUFFERED='1',\n",
++    "               PYTORCH_CUDA_ALLOC_CONF='expandable_segments:True')\n",
++    "\n",
++    "    busy = training_now()\n",
++    "    if busy:\n",
++    "        print('이미 돌고 있습니다. 끝날 때까지 두세요:')\n",
++    "        print(' ', busy[0][:140])\n",
++    "        return None\n",
++    "\n",
++    "    check = subprocess.run([PYTHON, 'scripts/check_environment.py',\n",
++    "                            '--dataset', 'mind-small'],\n",
++    "                           cwd=str(REPO), env=env, capture_output=True, text=True)\n",
++    "    if check.returncode:\n",
++    "        raise RuntimeError(check.stdout + check.stderr)\n",
++    "\n",
++    "    # 같은 폴더에 다른 조건의 실험이 섞이지 않게 기록 (Colab 판과 같은 규칙)\n",
++    "    (out / 'checkpoints').mkdir(parents=True, exist_ok=True)\n",
++    "    manifest, last = out / 'manifest.json', out / 'last.pt'\n",
++    "    record = {'git_commit': PINNED, 'command': command,\n",
++    "              'files_sha256': trial['files_sha256'],\n",
++    "              'resume_interval_minibatches': 1000}\n",
++    "    if manifest.exists():\n",
++    "        if json.loads(manifest.read_text()) != record:\n",
++    "            raise ValueError('이 폴더의 실험 조건이 현재와 다릅니다. '\n",
++    "                             '다른 폴더 이름을 쓰세요.')\n",
++    "    elif last.exists():\n",
++    "        raise ValueError('manifest.json 없이 last.pt 만 있습니다.')\n",
++    "    else:\n",
++    "        manifest.write_text(json.dumps(record, indent=2))\n",
++    "    shutil.copy2(UPLOADS / 'trial_popularity.json', out / 'popularity.json')\n",
++    "\n",
++    "    print('NRMS ·', '저장점에서 재개' if last.exists() else '처음부터 시작',\n",
++    "          '·', out.name, '·', '떼어냄' if background else '기다림', flush=True)\n",
++    "\n",
++    "    logpath = out / 'train.log'\n",
++    "    if background:\n",
++    "        with logpath.open('ab') as log, open(FULL_LOG, 'ab') as shared:\n",
++    "            stamp = (f'\\n===== {datetime.datetime.now():%Y-%m-%d %H:%M} '\n",
++    "                     f'{out.name} max_steps={max_steps} =====\\n').encode()\n",
++    "            log.write(stamp)\n",
++    "            shared.write(stamp)\n",
++    "            subprocess.Popen(command, cwd=str(REPO), env=env, stdout=log,\n",
++    "                             stderr=subprocess.STDOUT, start_new_session=True)\n",
++    "        print('띄웠습니다. 진행은 10번 셀로 보세요.')\n",
++    "        print('로그:', logpath)\n",
++    "        return None\n",
++    "\n",
++    "    with logpath.open('ab') as log:\n",
++    "        offset = log.tell()\n",
++    "        done = subprocess.run(command, cwd=str(REPO), env=env, stdout=log,\n",
++    "                              stderr=subprocess.STDOUT)\n",
++    "    if done.returncode:\n",
++    "        with logpath.open('rb') as log:\n",
++    "            log.seek(max(offset, log.seek(0, 2) - 4500))\n",
++    "            print(log.read().decode(errors='replace'))\n",
++    "        raise RuntimeError(f'학습 종료 코드 {done.returncode}')\n",
++    "    progress = out / 'progress.txt'\n",
++    "    if progress.is_file():\n",
++    "        print(progress.read_text().strip())\n",
++    "    return out\n",
++    "\n",
++    "\n",
++    "print('준비됨. 8번 셀에서 스모크 테스트부터 하세요.')\n"
++   ],
++   "outputs": [],
++   "execution_count": null
++  },
++  {
++   "cell_type": "markdown",
++   "metadata": {},
++   "source": [
++    "## 8. 스모크 테스트 (50 스텝)\n",
++    "\n",
++    "**본 학습 전에 반드시 통과시키세요.** 평가 impression 수가 count 실험과 같은지\n",
++    "봅니다. 여기서 틀리면 몇 시간 돌린 뒤에 비교가 불가능하다는 걸 알게 됩니다.\n",
++    "\n",
++    "이 셀은 기다립니다. **첫 실행은 오래 걸립니다** — Colab 판은 Drive 에서\n",
++    "전처리까지 끝난 트리를 복원했지만, 여기서는 zip 에서 시작하므로 GloVe 토큰화와\n",
++    "이웃 그래프 생성을 처음 한 번 해야 합니다 (`reprocess=false` 라도 파일이 없으면\n",
++    "만듭니다: `data_preprocess.py:243-247`). 30분 안팎 보시고, 그다음부터는 캐시를\n",
++    "씁니다.\n",
++    "\n",
++    "전처리 서명은 `trial_manifest.json` 의 `data_fingerprint` 를 그대로 물려받습니다.\n",
++    "4번 셀에서 sha256 이 일치한다는 걸 증명했으므로 서명도 맞습니다.\n"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "metadata": {},
++   "source": [
++    "run_nrms(SMOKE, '50')\n",
++    "\n",
++    "res = json.loads((SMOKE / 'val-latest.json').read_text())\n",
++    "print('평가 impression 수:', res['evaluated_impressions'],\n",
++    "      '| AUC:', round(res['auc'], 4))\n",
++    "assert res['evaluated_impressions'] == EXPECTED_IMPRESSIONS, \\\n",
++    "    (f\"평가 대상이 GLORY 실험과 다릅니다: {res['evaluated_impressions']} != \"\n",
++    "     f'{EXPECTED_IMPRESSIONS}')\n",
++    "print('\\n통과. 9번 셀로 가세요.')\n"
++   ],
++   "outputs": [],
++   "execution_count": null
++  },
++  {
++   "cell_type": "markdown",
++   "metadata": {},
++   "source": [
++    "## 9. 본 학습 — 떼어내서\n",
++    "\n",
++    "이 셀은 즉시 반환합니다. 커널이 끊겨도 학습은 계속됩니다.\n",
++    "끊긴 뒤에는 1번·7번 셀만 다시 실행하고 10번 셀로 진행을 보세요.\n",
++    "\n",
++    "다시 눌러도 `training_now()` 가 막으니 두 개가 붙을 일은 없습니다.\n",
++    "죽어 있었다면 `last.pt` 를 보고 자동으로 재개합니다.\n"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "metadata": {},
++   "source": [
++    "run_nrms(FULL, 'null', background=True)\n"
++   ],
++   "outputs": [],
++   "execution_count": null
++  },
++  {
++   "cell_type": "markdown",
++   "metadata": {},
++   "source": [
++    "## 10. 진행 확인\n"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "metadata": {},
++   "source": [
++    "busy = training_now()\n",
++    "print('돌고 있는 프로세스:', '있음' if busy else '없음')\n",
++    "for line in busy:\n",
++    "    print(' ', line[:140])\n",
++    "\n",
++    "for out in (SMOKE, FULL):\n",
++    "    last, best = out / 'last.pt', out / 'val-best.json'\n",
++    "    mark = '있음' if last.is_file() else '없음'\n",
++    "    print(f'\\n{out.name:<32}last.pt {mark}')\n",
++    "    if (out / 'progress.txt').is_file():\n",
++    "        print('   ', (out / 'progress.txt').read_text().strip()[:200])\n",
++    "    if best.is_file():\n",
++    "        row = json.loads(best.read_text())\n",
++    "        print(f\"    val-best  AUC {row['auc']:.6f}  \"\n",
++    "              f\"impressions {row['evaluated_impressions']}\")\n",
++    "\n",
++    "print()\n",
++    "print(tail(FULL / 'train.log', 15))\n"
++   ],
++   "outputs": [],
++   "execution_count": null
++  },
++  {
++   "cell_type": "markdown",
++   "metadata": {},
++   "source": [
++    "## 11. count 실험과 대조\n",
++    "\n",
++    "Colab 판 4번 셀입니다. 설정 차이와 평가 impression 동일성을 봅니다.\n",
++    "`count_full_seed3407_resume_v1/config.yaml` 과 `val-best.jsonl` 도 올려 두셨으면\n",
++    "둘 다 돌고, 없으면 있는 것만 돌립니다.\n"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "metadata": {},
++   "source": [
++    "import yaml\n",
++    "\n",
++    "count_config = UPLOADS / 'count_config.yaml'       # count 실험의 config.yaml\n",
++    "count_jsonl = UPLOADS / 'count_val-best.jsonl'     # count 실험의 예측\n",
++    "\n",
++    "\n",
++    "def flat(d, prefix=''):\n",
++    "    out = {}\n",
++    "    for k, v in d.items():\n",
++    "        key = f'{prefix}{k}'\n",
++    "        out.update(flat(v, key + '.') if isinstance(v, dict) else {key: v})\n",
++    "    return out\n",
++    "\n",
++    "\n",
++    "nrms_config = FULL / 'config.yaml'\n",
++    "if count_config.is_file() and nrms_config.is_file():\n",
++    "    a = flat(yaml.safe_load(count_config.read_text()))\n",
++    "    b = flat(yaml.safe_load(nrms_config.read_text()))\n",
++    "    expected = {'model.model_name', 'model.use_entity', 'model.k_hops',\n",
++    "                'result_dir', 'path.ckp_dir', 'path.pred_dir', 'path.output_dir',\n",
++    "                'logger.run_name', 'max_steps'}\n",
++    "    print('다른 설정 (O = 일부러 바꾼 것, X = 확인 필요)')\n",
++    "    for k in sorted(set(a) | set(b)):\n",
++    "        if a.get(k) != b.get(k):\n",
++    "            mark = 'O' if k in expected or k.startswith('hydra') else 'X'\n",
++    "            print(f' {mark} {k}: count={a.get(k)!r}  nrms={b.get(k)!r}')\n",
++    "else:\n",
++    "    print('config 대조 건너뜀 —',\n",
++    "          f'{count_config.name} 없음' if not count_config.is_file()\n",
++    "          else f'{nrms_config} 없음')\n",
++    "\n",
++    "\n",
++    "def keys(path):\n",
++    "    with path.open() as fh:\n",
++    "        return [(r['impression_id'], r['user_id'], tuple(r['candidates']),\n",
++    "                 tuple(r['labels'])) for r in map(json.loads, fh)]\n",
++    "\n",
++    "\n",
++    "mine = FULL / 'val-best.jsonl'\n",
++    "if count_jsonl.is_file() and mine.is_file():\n",
++    "    print('\\n평가 impression·후보·정답 완전히 동일:',\n",
++    "          keys(mine) == keys(count_jsonl))\n",
++    "else:\n",
++    "    print('\\nimpression 대조 건너뜀 —',\n",
++    "          f'{count_jsonl.name} 없음' if not count_jsonl.is_file()\n",
++    "          else f'{mine} 없음')\n"
++   ],
++   "outputs": [],
++   "execution_count": null
++  },
++  {
++   "cell_type": "markdown",
++   "metadata": {},
++   "source": [
++    "## 12. 받아 가기 ← **끄기 전에 반드시**\n",
++    "\n",
++    "이 Pod 에도 영구 볼륨이 없습니다. 받지 않고 Stop 하면 전부 사라집니다.\n"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "metadata": {},
++   "source": [
++    "stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M')\n",
++    "bundle = WORK / f'mind-nrms-{stamp}.tar.gz'\n",
++    "\n",
++    "small = []\n",
++    "for out in (SMOKE, FULL):\n",
++    "    for name in ('val-best.json', 'val-latest.json', 'manifest.json',\n",
++    "                 'config.yaml', 'progress.txt', 'popularity.json',\n",
++    "                 'train.log', 'best_step.txt'):\n",
++    "        if (out / name).is_file():\n",
++    "            small.append(out / name)\n",
++    "if pathlib.Path(FULL_LOG).is_file():\n",
++    "    small.append(pathlib.Path(FULL_LOG))\n",
++    "\n",
++    "with tarfile.open(bundle, 'w:gz') as tar:\n",
++    "    for p in small:\n",
++    "        tar.add(p, arcname=str(p.relative_to(WORK)))\n",
++    "print(f'작은 파일 {len(small)}개: {bundle}  '\n",
++    "      f'({bundle.stat().st_size / 1024:.0f} KB)')\n",
++    "\n",
++    "# 예측 jsonl 은 따로. 짝 부트스트랩을 다시 돌리려면 이게 있어야 합니다.\n",
++    "for out in (SMOKE, FULL):\n",
++    "    p = out / 'val-best.jsonl'\n",
++    "    if not p.is_file():\n",
++    "        continue\n",
++    "    one = WORK / f'{out.name}-jsonl.tar.gz'\n",
++    "    with tarfile.open(one, 'w:gz') as tar:\n",
++    "        tar.add(p, arcname='val-best.jsonl')\n",
++    "        for name in ('val-best.json', 'manifest.json'):\n",
++    "            if (out / name).is_file():\n",
++    "                tar.add(out / name, arcname=name)\n",
++    "    print(f'{one.stat().st_size / 1024**2:>7.1f} MB  {one}')\n",
++    "\n",
++    "print('\\n왼쪽 파일 탐색기에서 우클릭 → Download.')\n",
++    "print('다 받으시면 Pod 을 Stop 하셔도 됩니다.')\n"
++   ],
++   "outputs": [],
++   "execution_count": null
++  }
++ ],
++ "metadata": {
++  "kernelspec": {
++   "display_name": "Python 3",
++   "language": "python",
++   "name": "python3"
++  },
++  "language_info": {
++   "name": "python",
++   "version": "3.11"
++  }
++ },
++ "nbformat": 4,
++ "nbformat_minor": 5
++}
+diff --git a/scripts/run_experiment.py b/scripts/run_experiment.py
+index 4ab61eb..e9299cc 100644
+--- a/scripts/run_experiment.py
++++ b/scripts/run_experiment.py
+@@ -32,6 +32,11 @@ def parser():
+                         'other value additionally multiplies each message by the normalised '
+                         'score, so the strength of a transition reaches the aggregation rather '
+                         'than only its rank. Shares --lambda with --method.')
++    p.add_argument('--model', choices=['GLORY', 'NRMS'], default='GLORY',
++                   help='which architecture to train. NRMS is the contextual baseline: '
++                        'it reuses GLORY data loading so it sees the same training '
++                        'samples and the same validation impressions, but reads no graph '
++                        'edges, so --method and --edge-weight make no difference to it.')
+     p.add_argument('--lambda', dest='shrinkage', type=float, default=5)
+     p.add_argument('--seed', type=int, default=3407)
+     p.add_argument('--data-dir', type=Path)
+@@ -69,14 +74,21 @@ def parser():
+ 
+ def build_command(args, data, output, positives, val_len, test_len):
+     config = 'small' if args.dataset == 'mind-small' else 'adressa'
++    # The dataset config sets model.* after the model config, so k_hops and
++    # use_entity have to be overridden here rather than in configs/model/NRMS.yaml.
++    # NRMS has no graph and no entity tower; without these the dataset config's
++    # own model.* values would still ask the loader for 2-hop neighbours.
++    extra = ['model.k_hops=0', 'model.use_entity=false'] if args.model == 'NRMS' \
++        else ['model.k_hops=2']
+     return [sys.executable, str(ROOT / 'src/main.py'), '--config-name', config,
++            f'model={args.model}', *extra,
+             f'dataset.dataset_dir={data}', f'result_dir={output}',
+             f'path.ckp_dir={output / "checkpoints"}', f'path.pred_dir={output}',
+             f'neighbor_method={args.method}', f'pmi_lambda={args.shrinkage}',
+             f'edge_weight={args.edge_weight}',
+             f'seed={args.seed}', 'batch_size=16', 'accumulation_steps=2',
+             'optimizer.lr=0.0002', f'num_epochs={args.epochs}', 'gpu_num=1', 'npratio=4',
+-            'model.num_neighbors=8', 'model.k_hops=2', 'model.directed=true',
++            'model.num_neighbors=8', 'model.directed=true',
+             'model.use_graph_type=0', 'model.head_num=20', 'model.head_dim=20',
+             'dropout_probability=0.2', 'warmup_ratio=0.1', 'early_stop_patience=5',
+             f'val_skip_epochs={args.val_skip_epochs}', f'val_steps={args.val_steps}', 'num_workers=0',
+@@ -126,6 +138,8 @@ def main():
+     folder = 'MINDsmall' if args.dataset == 'mind-small' else 'AdressaSmall'
+     data = (args.data_dir or ROOT / 'data' / folder).resolve()
+     run_name = f'{args.dataset}-{args.method}-lambda{args.shrinkage:g}-seed{args.seed}'
++    if args.model != 'GLORY':
++        run_name = f'{args.dataset}-{args.model}-{args.method}-lambda{args.shrinkage:g}-seed{args.seed}'
+     if args.edge_weight != 'none':
+         run_name += f'-w{args.edge_weight}'
+     if args.checkpoint:
+@@ -159,7 +173,8 @@ def main():
+     check_cache(data, files, args.prepare)
+     fingerprint = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+     command.append(f'data_fingerprint={fingerprint}')
+-    manifest = {'dataset': args.dataset, 'method': args.method, 'lambda': args.shrinkage,
++    manifest = {'dataset': args.dataset, 'model': args.model,
++                'method': args.method, 'lambda': args.shrinkage,
+                 'edge_weight': args.edge_weight,
+                 'seed': args.seed, 'command': command, 'training': info, 'files_sha256': files,
+                 'git_commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
+diff --git a/scripts/run_runpod.sh b/scripts/run_runpod.sh
+index ab25658..7b1496a 100755
+--- a/scripts/run_runpod.sh
++++ b/scripts/run_runpod.sh
+@@ -37,6 +37,11 @@ VAL_IMPRESSIONS="${VAL_IMPRESSIONS:-50000}"
+ # just prepare the data", and `:-` would quietly restore the default instead.
+ ARMS="${ARMS-count:none count:ppmi ppmi:none}"
+ LAMBDA="${LAMBDA:-5}"
++# GLORY, or NRMS for the contextual baseline. NRMS reuses the same data loading,
++# so it sees the same training samples and the same validation impressions, but
++# reads no graph edges: ARMS still names method:weight pairs and they make no
++# difference to it, so run it as ARMS="count:none".
++MODEL="${MODEL:-GLORY}"
+ STOP_WHEN_DONE="${STOP_WHEN_DONE:-0}"
+ MAX_HOURS="${MAX_HOURS:-12}"
+ 
+@@ -54,6 +59,8 @@ export PYTHONUNBUFFERED=1
+ 
+ say() { printf '\n=== %s — %s\n' "$(date -u '+%H:%M:%SZ')" "$*"; }
+ 
++[ "$MODEL" = GLORY ] || say "model: $MODEL (contextual baseline, no graph)"
++
+ # GNU stat on Linux, BSD stat on macOS, so that a dry run on a laptop behaves.
+ file_size() { stat -c%s "$1" 2>/dev/null || stat -f%z "$1" 2>/dev/null || echo 0; }
+ 
+@@ -190,6 +197,10 @@ for row in report["results"]:
+ run_dir_for() {
+   local method="$1" weight="$2"
+   local name="adressa-1week-${method}-lambda${LAMBDA}-seed${SEED}-val$((VAL_IMPRESSIONS / 1000))k-e${EPOCHS}"
++  # Both architectures run as method=count, so the directory has to say which.
++  if [ "$MODEL" != GLORY ]; then
++    name="adressa-1week-${MODEL}-${method}-lambda${LAMBDA}-seed${SEED}-val$((VAL_IMPRESSIONS / 1000))k-e${EPOCHS}"
++  fi
+   if [ "$weight" = none ]; then
+     printf '%s/%s' "$RUNS" "$name"
+   else
+@@ -219,7 +230,8 @@ for arm in $ARMS; do
+   fi
+ 
+   cmd=(python "$REPO/scripts/run_experiment.py"
+-       --dataset adressa-1week --method "$method" --edge-weight "$weight"
++       --dataset adressa-1week --model "$MODEL"
++       --method "$method" --edge-weight "$weight"
+        --lambda "$LAMBDA" --seed "$SEED"
+        --data-dir "$DATA" --output "$out"
+        --save-every 1000 --val-steps "$VAL_STEPS"
+diff --git a/src/models/NRMS.py b/src/models/NRMS.py
+new file mode 100644
+index 0000000..010a51d
+--- /dev/null
++++ b/src/models/NRMS.py
+@@ -0,0 +1,63 @@
++"""NRMS baseline that runs on the GLORY data pipeline.
++
++The loader still produces GLORY's subgraph batches so that NRMS sees exactly the
++same training samples and the same validation impressions as GLORY. NRMS only
++reads the clicked-news positions from those batches and ignores every graph
++edge and entity input.
++
++Structure (Wu et al., EMNLP 2019):
++  news encoder : title words -> multi-head self-attention -> attention pooling
++  user encoder : clicked news -> multi-head self-attention -> attention pooling
++  click score  : dot product of candidate news and user vectors
++The news and user encoders are the same classes GLORY uses, so the only
++difference from GLORY is the missing global graph / entity parts.
++"""
++import torch.nn as nn
++
++from models.component.nce_loss import NCELoss
++from models.component.news_encoder import NewsEncoder
++from models.component.user_encoder import UserEncoder
++from models.base.layers import DotProduct
++
++
++class NRMS(nn.Module):
++    def __init__(self, cfg, glove_emb=None, entity_emb=None):
++        super().__init__()
++        self.cfg = cfg
++        self.news_dim = cfg.model.head_num * cfg.model.head_dim
++
++        # data_load.py calls model.module.local_news_encoder for validation,
++        # so this attribute name has to stay the same as in GLORY.
++        self.local_news_encoder = NewsEncoder(cfg, glove_emb)
++        self.user_encoder = UserEncoder(cfg)
++        self.click_predictor = DotProduct()
++        self.loss_fn = NCELoss()
++
++    def forward(self, subgraph, mapping_idx, candidate_news, candidate_entity, entity_mask, label=None):
++        # mapping_idx: [batch, his_size], front-padded with -1
++        mask = mapping_idx != -1
++        mapping_idx = mapping_idx.masked_fill(~mask, 0)
++
++        batch_size, num_clicked = mapping_idx.shape
++        token_dim = candidate_news.shape[-1]
++
++        # Encode every node of the batched subgraph once, then pick the clicked news.
++        x_encoded = self.local_news_encoder(subgraph.x.view(1, -1, token_dim)).view(-1, self.news_dim)
++        clicked_emb = x_encoded[mapping_idx].masked_fill(~mask.unsqueeze(-1), 0)
++        clicked_emb = clicked_emb.view(batch_size, num_clicked, self.news_dim)
++
++        user_emb = self.user_encoder(clicked_emb, mask)            # [batch, news_dim]
++        cand_emb = self.local_news_encoder(candidate_news)         # [batch, npratio+1, news_dim]
++
++        score = self.click_predictor(cand_emb, user_emb)            # [batch, npratio+1]
++        loss = self.loss_fn(score, label)
++        return loss, score
++
++    def validation_process(self, subgraph, mappings, clicked_entity, candidate_emb, candidate_entity, entity_mask):
++        # In validation, subgraph.x and candidate_emb are already news-encoder outputs.
++        num_clicked = len(mappings)
++        clicked_emb = subgraph.x[mappings, :].view(1, num_clicked, self.news_dim)
++
++        user_emb = self.user_encoder(clicked_emb)                  # [1, news_dim]
++        scores = self.click_predictor(candidate_emb.unsqueeze(0), user_emb)
++        return scores.view(-1).cpu().tolist()
+diff --git a/tests/test_runner.py b/tests/test_runner.py
+index b222e1f..974eb00 100644
+--- a/tests/test_runner.py
++++ b/tests/test_runner.py
+@@ -143,3 +143,60 @@ class TimeBudgetTests(unittest.TestCase):
+         longer = module.parser().parse_args(['--dataset', 'adressa-1week', '--max-steps', '2000'])
+         self.assertNotEqual(module.build_command(short, Path('/tmp/d'), Path('/tmp/r'), 100, 20, 20),
+                             module.build_command(longer, Path('/tmp/d'), Path('/tmp/r'), 100, 20, 20))
++
++
++class ArchitectureTests(unittest.TestCase):
++    """--model picks the architecture; NRMS is the contextual baseline."""
++
++    def command(self, *argv):
++        args = module.parser().parse_args(list(argv))
++        return args, module.build_command(args, Path('/tmp/d'), Path('/tmp/r'), 100, 20, 20)
++
++    def test_glory_is_the_default_and_keeps_two_hops(self):
++        _, command = self.command('--dataset', 'adressa-1week')
++        self.assertIn('model=GLORY', command)
++        self.assertIn('model.k_hops=2', command)
++        self.assertNotIn('model.use_entity=false', command)
++
++    def test_nrms_drops_the_graph_and_the_entity_tower(self):
++        """The dataset config sets model.* last, so these must be overridden here."""
++        _, command = self.command('--dataset', 'adressa-1week', '--model', 'NRMS')
++        self.assertIn('model=NRMS', command)
++        self.assertIn('model.k_hops=0', command)
++        self.assertIn('model.use_entity=false', command)
++
++    def test_hops_are_set_exactly_once(self):
++        """Two model.k_hops overrides would leave the effective value to argv order."""
++        for argv in (['--dataset', 'adressa-1week'],
++                     ['--dataset', 'adressa-1week', '--model', 'NRMS'],
++                     ['--dataset', 'mind-small', '--model', 'NRMS']):
++            with self.subTest(argv=argv):
++                _, command = self.command(*argv)
++                hops = [x for x in command if x.startswith('model.k_hops')]
++                self.assertEqual(len(hops), 1, hops)
++
++    def test_nrms_matches_the_colab_baseline_overrides(self):
++        """The MIND-small NRMS run was launched with exactly these four."""
++        _, command = self.command('--dataset', 'mind-small', '--model', 'NRMS')
++        for override in ('model=NRMS', 'model.use_entity=false',
++                         'model.k_hops=0', 'neighbor_method=count'):
++            self.assertIn(override, command)
++
++    def test_run_names_do_not_collide_between_architectures(self):
++        """Both arms use --method count, so the name has to carry the model."""
++        names = set()
++        for model in ('GLORY', 'NRMS'):
++            args = module.parser().parse_args(['--dataset', 'adressa-1week',
++                                               '--model', model])
++            name = (f'{args.dataset}-{args.method}-lambda{args.shrinkage:g}'
++                    f'-seed{args.seed}')
++            if args.model != 'GLORY':
++                name = (f'{args.dataset}-{args.model}-{args.method}'
++                        f'-lambda{args.shrinkage:g}-seed{args.seed}')
++            names.add(name)
++        self.assertEqual(len(names), 2, names)
++
++    def test_only_known_architectures_are_accepted(self):
++        with self.assertRaises(SystemExit):
++            module.parser().parse_args(['--dataset', 'adressa-1week',
++                                        '--model', 'LSTUR'])

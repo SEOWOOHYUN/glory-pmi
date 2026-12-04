@@ -1,0 +1,33 @@
+defaults:
+  - default
+  - _self_
+
+# NRMS baseline on the GLORY data pipeline.
+# use_graph stays true only so that the loader builds the same batches and
+# validation impressions as GLORY; the NRMS model never reads graph edges.
+# Note: configs/small.yaml sets model.use_entity / k_hops / num_neighbors after
+# this file, so pass model.use_entity=false model.k_hops=0 on the command line.
+model_name: NRMS
+use_graph: true
+use_entity: false
+k_hops: 0
+directed: true
+use_graph_type: 0
+num_neighbors: 8
+entity_neighbors: 10
+
+his_size: 50
+title_size: 30
+abstract_size: 50
+word_freq_threshold: 1
+entity_size: 5
+
+word_emb_dim: 300
+category_emb_dim: 100
+subcategory_emb_dim: 100
+entity_emb_dim: 100
+
+attention_hidden_dim: 200
+head_num: 20
+head_dim: 20
+word_filter_num: 0

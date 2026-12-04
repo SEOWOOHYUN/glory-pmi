@@ -10,6 +10,26 @@ import pickle
 
 from dataload.dataset import *
 from dataload.neighbor_scoring import neighbor_cache_name
+from dataload.edge_weighting import edge_weights
+
+def apply_edge_weights(cfg, news_graph, mode):
+    """Replace the in-memory edge_attr with normalised weights when weighting is on.
+
+    Only the tensor handed to the model changes. The integer counts stay on disk, and
+    the neighbour ranking is rebuilt from that file in prepare_neighbor_list, so the
+    selection and the weighting cannot disagree. build_subgraph already slices
+    edge_attr alongside edge_index, so the weights follow each induced subgraph.
+    """
+    method = getattr(cfg, 'edge_weight', 'none')
+    if method == 'none':
+        return news_graph
+    weight = edge_weights(news_graph.edge_index, news_graph.edge_attr, method,
+                          cfg.pmi_lambda, news_graph.num_nodes)
+    news_graph.edge_attr = weight
+    print(f"[{mode}] Edge weighting '{method}': {weight.numel()} edges, "
+          f"mean {weight.mean():.6f}, max {weight.max():.6f}")
+    return news_graph
+
 
 def load_data(cfg, mode='train', model=None, local_rank=0):
     data_dir = {"train": cfg.dataset.train_dir, "val": cfg.dataset.val_dir, "test": cfg.dataset.test_dir}
@@ -26,6 +46,7 @@ def load_data(cfg, mode='train', model=None, local_rank=0):
 
             if cfg.model.directed is False:
                 news_graph.edge_index, news_graph.edge_attr = to_undirected(news_graph.edge_index, news_graph.edge_attr)
+            news_graph = apply_edge_weights(cfg, news_graph, mode)
             print(f"[{mode}] News Graph Info: {news_graph}")
 
 
@@ -87,6 +108,7 @@ def load_data(cfg, mode='train', model=None, local_rank=0):
 
             if cfg.model.directed is False:
                 news_graph.edge_index, news_graph.edge_attr = to_undirected(news_graph.edge_index, news_graph.edge_attr)
+            news_graph = apply_edge_weights(cfg, news_graph, mode)
             print(f"[{mode}] News Graph Info: {news_graph}")
 
             if cfg.model.use_entity:

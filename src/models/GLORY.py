@@ -26,9 +26,13 @@ class GLORY(nn.Module):
         self.local_news_encoder = NewsEncoder(cfg, glove_emb)
 
         # GCN
+        # Kept as a Sequential of one conv so the module tree -- and therefore the
+        # state_dict keys of checkpoints trained before edge weighting existed -- is
+        # unchanged. Weighted calls reach the conv directly through _encode_graph.
         self.global_news_encoder = Sequential('x, index', [
             (GatedGraphConv(self.news_dim, num_layers=3, aggr='add'),'x, index -> x'),
         ])
+        self.edge_weighting = getattr(cfg, 'edge_weight', 'none')
         # Entity
         if self.use_entity:
             pretrain = torch.from_numpy(entity_emb).float()
@@ -57,6 +61,23 @@ class GLORY(nn.Module):
         self.loss_fn = NCELoss()
 
 
+    def _encode_graph(self, x, subgraph):
+        """Run the global encoder, passing per-edge weights when they are enabled.
+
+        With weighting off this calls the Sequential exactly as upstream does, so the
+        unweighted arm is bit-for-bit the original computation. With weighting on, the
+        loader has already replaced `edge_attr` with normalised weights (see
+        dataload.edge_weighting), and GatedGraphConv multiplies each message by them.
+        """
+        if self.edge_weighting == 'none':
+            return self.global_news_encoder(x, subgraph.edge_index)
+        weight = getattr(subgraph, 'edge_attr', None)
+        if weight is None:
+            raise ValueError('edge weighting is enabled but the subgraph carries no edge_attr')
+        return self.global_news_encoder[0](x, subgraph.edge_index,
+                                           weight.reshape(-1).to(x.dtype))
+
+
     def forward(self, subgraph, mapping_idx, candidate_news, candidate_entity, entity_mask, label=None):
         # -------------------------------------- clicked ----------------------------------
         mask = mapping_idx != -1
@@ -69,7 +90,7 @@ class GLORY(nn.Module):
         x_flatten = subgraph.x.view(1, -1, token_dim)
         x_encoded = self.local_news_encoder(x_flatten).view(-1, self.news_dim)
 
-        graph_emb = self.global_news_encoder(x_encoded, subgraph.edge_index)
+        graph_emb = self._encode_graph(x_encoded, subgraph)
 
         clicked_origin_emb = x_encoded[mapping_idx, :].masked_fill(~mask.unsqueeze(-1), 0).view(batch_size, num_clicked, self.news_dim)
         clicked_graph_emb = graph_emb[mapping_idx, :].masked_fill(~mask.unsqueeze(-1), 0).view(batch_size, num_clicked, self.news_dim)
@@ -106,7 +127,7 @@ class GLORY(nn.Module):
         
         batch_size, num_news, news_dim = 1, len(mappings), candidate_emb.shape[-1]
 
-        title_graph_emb = self.global_news_encoder(subgraph.x, subgraph.edge_index)
+        title_graph_emb = self._encode_graph(subgraph.x, subgraph)
         clicked_graph_emb = title_graph_emb[mappings, :].view(batch_size, num_news, news_dim)
         clicked_origin_emb = subgraph.x[mappings, :].view(batch_size, num_news, news_dim)
 

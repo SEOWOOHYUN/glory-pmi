@@ -1,0 +1,69 @@
+# 52053ff — shrunk_ppmi:none (2026-12-02 early) 가 쓴 커밋
+
+commit 52053ff251a115c5d9d285b620a3ac66e7aa1022
+Author: 현서우 <seowoo@hyeonseouui-MacBookAir.local>
+Date:   Wed Dec 2 09:20:54 2026 +0900
+
+    Add a day-two notebook that runs only the arm still missing
+    
+    The pod has no persistent volume, so Stop destroyed /workspace: the four
+    finished arms' checkpoints and val-best.jsonl files are gone, and nothing was
+    downloaded except the notebook itself. Their point estimates survive only in
+    that notebook's saved output.
+    
+    So this notebook carries the 2026-12-01 numbers as RECORDED and falls back to
+    them when a run directory is absent. One arm (shrunk_ppmi:none, ~2h) now
+    completes the five-arm table. Confidence intervals do not come back with it:
+    compare_runs.py needs both arms' per-user predictions, and count:none's are
+    gone, so the paired step reports what it is missing and skips.
+    
+    run_dir and the paired-comparison filename are checked byte-for-byte against
+    run_runpod.sh's run_dir_for, including the -wnone suffix the shell's
+    ${arm/:/-w} produces for a none pair -- a mismatch would silently re-run a
+    finished arm or redo a comparison.
+    
+    Cell 4 restores downloaded jsonl files into their run directories so the
+    runner can do the bootstrap itself. Cell 7 refuses to train an arm whose
+    directory holds a restored jsonl but no last.pt, because the runner treats
+    that as a start that died and deletes the directory.
+    
+    Every source line ends with a newline and every code cell is ast.parse'd by
+    the generator; without that Jupyter joins a cell into one line, which is how
+    the first notebook shipped unrunnable.
+    
+    Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+
+
+# 9a93a50 — count:none / count:shrunk_ppmi / NRMS (2026-12-02) 가 쓴 커밋
+
+commit 9a93a508d082c08f8c4d677f4cc60534301d4fc3
+Author: seowoo <seowoo@hyeonseouui-MacBookAir.local>
+Date:   Wed Dec 2 17:54:03 2026 +0900
+
+    Add the NRMS baseline and finish Adressa in one pod session
+    
+    Adressa has no prior-model comparison: every arm is GLORY. NRMS was the
+    baseline for MIND-small, but it lived in the author's Drive and was never
+    in this repository, so src/models/NRMS.py and configs/model/NRMS.yaml are
+    added here. Adressa needs neither of the things that made the MIND-small
+    port awkward: load_model falls back to a learned embedding when
+    dataset_lang is not english, so no GloVe, and configs/adressa.yaml
+    already sets use_entity false.
+    
+    run_experiment.py gains --model. The dataset configs set model.* after the
+    model config, so k_hops and use_entity have to be overridden on the
+    command line rather than in configs/model/NRMS.yaml; the flag emits
+    exactly the four overrides the Colab NRMS run used. run_runpod.sh gains a
+    matching MODEL knob, and its run directory carries the architecture
+    because both arms run as method=count. GLORY directory names are
+    unchanged, so the December runs are still found.
+    
+    The notebook replaces RunPod_Adressa_CI.ipynb rather than sitting beside
+    it: that notebook also had to train GLORY count:none, and running the two
+    separately would spend the baseline's 1.5 hours twice. One session now
+    trains count:none, count:shrunk_ppmi and NRMS in that order -- most
+    important first, so a dead pod still leaves the headline -- and produces
+    three intervals, the third by restoring the predictions downloaded on
+    December 2 and gated on the data fingerprint.
+    
+    Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
