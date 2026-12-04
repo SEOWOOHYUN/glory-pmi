@@ -200,3 +200,47 @@ class ArchitectureTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             module.parser().parse_args(['--dataset', 'adressa-1week',
                                         '--model', 'LSTUR'])
+
+
+class SeedTests(unittest.TestCase):
+    """The seed-variance study needs every seed to share one evaluation set.
+
+    FULL and DATA are named without a seed, so if one knob drove both training
+    and preparation, a warm pod would reuse the data it already had while a
+    fresh pod would build a different validation subsample. Same command, two
+    different measurements, no error either way. These are text-level assertions
+    on the shell script, which is the only place the two seeds can be confused.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.runner = (Path(__file__).resolve().parents[1]
+                      / 'scripts/run_runpod.sh').read_text()
+
+    def test_preparation_uses_the_data_seed(self):
+        self.assertIn('--output "$FULL" --seed "$DATA_SEED"', self.runner)
+
+    def test_validation_subsample_uses_the_data_seed(self):
+        self.assertIn('--val-impressions "$VAL_IMPRESSIONS" --seed "$DATA_SEED"',
+                      self.runner)
+
+    def test_training_uses_the_training_seed(self):
+        self.assertIn('--lambda "$LAMBDA" --seed "$SEED"', self.runner)
+
+    def test_both_seeds_default_to_the_december_value(self):
+        self.assertIn('SEED="${SEED:-3407}"', self.runner)
+        self.assertIn('DATA_SEED="${DATA_SEED:-3407}"', self.runner)
+
+    def test_run_directories_are_named_by_the_training_seed(self):
+        """Two seeds must not land in one directory, or the second resumes the first."""
+        for line in self.runner.splitlines():
+            if 'local name="adressa-1week' in line:
+                self.assertIn('seed${SEED}', line)
+                self.assertNotIn('DATA_SEED', line)
+
+    def test_seeds_reach_the_training_command_separately(self):
+        """run_experiment.py takes one --seed; it is the training seed."""
+        args = module.parser().parse_args(['--dataset', 'adressa-1week', '--seed', '42'])
+        command = module.build_command(args, Path('/tmp/d'), Path('/tmp/r'), 100, 20, 20)
+        self.assertIn('seed=42', command)
+        self.assertEqual(1, sum(c.startswith('seed=') for c in command))

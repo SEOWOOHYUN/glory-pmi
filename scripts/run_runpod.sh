@@ -15,6 +15,9 @@
 # Knobs (environment variables, all optional):
 #   STORE=/workspace/glory-pmi-store   data and results live here; keep it on the volume
 #   EPOCHS=2  VAL_SKIP_EPOCHS=1  VAL_STEPS=5000  VAL_IMPRESSIONS=50000  SEED=3407
+#   DATA_SEED=3407                     preparation seed; hold it fixed while
+#                                      varying SEED, or the arms stop sharing
+#                                      an evaluation set
 #   ARMS="count:none count:ppmi ppmi:none"   method:edge_weight pairs, in order;
 #                                      ARMS="" prepares the data and trains nothing
 #   SKIP_INSTALL=1                     reuse an environment you already installed
@@ -28,7 +31,15 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STORE="${STORE:-/workspace/glory-pmi-store}"
+# SEED is the TRAINING seed: model init, shuffling, dropout. DATA_SEED is the
+# PREPARATION seed: negative sampling and the validation subsample. They are
+# separate because FULL and DATA are named without a seed, so a warm pod would
+# silently reuse whatever data it already had while a fresh pod would build a
+# different validation split -- the same run would measure two different things
+# depending on pod state. Keep DATA_SEED at 3407 for every seed in the variance
+# study so all seeds share one evaluation set and one files_sha256.
 SEED="${SEED:-3407}"
+DATA_SEED="${DATA_SEED:-3407}"
 EPOCHS="${EPOCHS:-2}"
 VAL_SKIP_EPOCHS="${VAL_SKIP_EPOCHS:-1}"
 VAL_STEPS="${VAL_STEPS:-5000}"
@@ -167,7 +178,7 @@ say "archive OK ($actual bytes)"
 if [ ! -d "$FULL" ]; then
   say 'preparing Adressa (CET days 1-4 history, 5 train, 6 val, 7 test)'
   python "$REPO/scripts/prepare_data.py" adressa-1week \
-      --archive "$ARCHIVE" --output "$FULL" --seed "$SEED" --negatives 20
+      --archive "$ARCHIVE" --output "$FULL" --seed "$DATA_SEED" --negatives 20
 fi
 
 # Validation is sampled, training and test are hard-linked unmodified. A full
@@ -177,9 +188,10 @@ if [ ! -d "$DATA" ]; then
   say "reducing the validation split to ~$VAL_IMPRESSIONS impressions"
   python "$REPO/scripts/reduce_validation.py" \
       --input "$FULL" --output "$DATA" \
-      --val-impressions "$VAL_IMPRESSIONS" --seed "$SEED"
+      --val-impressions "$VAL_IMPRESSIONS" --seed "$DATA_SEED"
 fi
 
+say "seeds: training $SEED, preparation $DATA_SEED"
 say 'graph audit (CPU) — does the neighbour set actually change?'
 python "$REPO/scripts/audit_graph.py" \
     --behaviors "$FULL/train/behaviors.tsv" --output "$RUNS/adressa-graph.json" --k 8 \
